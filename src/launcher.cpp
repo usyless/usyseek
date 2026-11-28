@@ -700,20 +700,7 @@ private:
     }
 
     static FixedWString<96> hotkey_text(const Settings& s) noexcept {
-        FixedWString<96> t;
-        if (s.hotkey_mods & MOD_CONTROL) t.append(L"Ctrl+");
-        if (s.hotkey_mods & MOD_ALT) t.append(L"Alt+");
-        if (s.hotkey_mods & MOD_SHIFT) t.append(L"Shift+");
-        if (s.hotkey_mods & MOD_WIN) t.append(L"Win+");
-        std::array<wchar_t, 64> name; // NOLINT(cppcoreguidelines-pro-type-member-init)
-        const UINT sc = MapVirtualKeyW(s.hotkey_vk, MAPVK_VK_TO_VSC) << 16u;
-        if (s.hotkey_vk == VK_SPACE) {
-            wcscpy_s(name.data(), name.size(), L"Space");
-        } else if (GetKeyNameTextW(static_cast<LONG>(sc), name.data(), static_cast<int>(name.size())) == 0) {
-            name[0] = L'\0';
-        }
-        t.append(name.data());
-        return t;
+        return usylibpp::windows::input::format_vk_label(s.hotkey_mods, s.hotkey_vk);
     }
 
     void show_menu() {

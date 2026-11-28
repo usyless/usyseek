@@ -408,12 +408,7 @@ inline bool save_theme_file(const fs::path& path, const ThemeSpec& spec) {
     }
     out += "\n}\n";
 
-    const fs::path tmp = ulp::str::concat_strings(path.wstring(), L".tmp.", to_fixed_wstr(GetCurrentProcessId()).view());
-    if (!ulp::fs::write(tmp, std::string_view{out})) return false;
-    if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) return true;
-    std::error_code ec;
-    fs::remove(tmp, ec);
-    return false;
+    return write_file_atomic(path, std::string_view{out});
 }
 
 /// Discovers built-in and JSON themes in `data/themes/` and resolves the active `Theme`.

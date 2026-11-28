@@ -10,6 +10,7 @@
 #include <d2d1_3.h>
 #include <d2d1_3helper.h>
 #include <dwmapi.h>
+#include <usylibpp/windows/darkmode.hpp>
 
 #include <algorithm>
 #include <array>
@@ -257,17 +258,7 @@ struct Theme {
 
 /// Reads Windows Settings -> Personalize -> AppsUseLightTheme (returns true for dark mode).
 [[nodiscard]] inline bool windows_uses_dark_mode() noexcept {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_READ, &key) != ERROR_SUCCESS) {
-        return true;
-    }
-    DWORD val = 0;
-    DWORD sz = sizeof(val);
-    DWORD type = 0;
-    const LSTATUS st = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &sz);
-    RegCloseKey(key);
-    if (st == ERROR_SUCCESS && type == REG_DWORD) return val == 0;
-    return true;
+    return usylibpp::windows::darkmode::is_apps_dark_theme(true);
 }
 
 /// Reads the user's Windows accent color (falling back to Windows blue if unavailable/greyscale).
