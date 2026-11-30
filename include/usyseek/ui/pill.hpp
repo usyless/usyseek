@@ -125,7 +125,12 @@ public:
         sh_.poll_indexer(true);
         sh_.refresh_hotkey_state();
         if (!sh_.test_mode && sh_.on_ui_opened) sh_.on_ui_opened();
-        if (preview_valid()) request_preview();
+        if (preview_valid()) {
+            request_preview();
+        } else if (results_stale_ && !debounce_pending_ && !trim(field_.text).empty() && sh_.engine.db_ready()) {
+            results_stale_ = false;
+            run_search(0);
+        }
         SetTimer(hwnd_, TIMER_STATUS, 1000, nullptr);
         if (glass_active() && !sh_.test_mode) SetTimer(hwnd_, TIMER_GLASS, 16, nullptr);
         if (sh_.visibility_changed) sh_.visibility_changed();
@@ -322,6 +327,10 @@ public:
     void render(bool from_drag_pump = false) {
         if (rendering_ || (!visible() && !sh_.test_mode)) return;
         if (!ensure_target()) return;
+        if (deferred_thumbs_ || sh_.thumbs.has_done() || sh_.previews.has_done()) {
+            on_thumbs(false);
+            full_dirty_ = true;
+        }
         if (!prepare_preview_media()) return;
         rendering_ = true;
         const auto clear_rendering = wil::scope_exit([&] { rendering_ = false; });
@@ -920,6 +929,7 @@ private:
         KillTimer(hwnd_, TIMER_DEBOUNCE);
         debounce_pending_ = false;
         if (offset == 0) {
+            results_stale_ = false;
             const std::wstring q = trim(field_.text);
             if (q.empty()) {
                 ++seq_;
@@ -961,6 +971,14 @@ public:
         has_more_ = r->has_more;
         semantic_ = r->semantic;
         if (!r->append) {
+            if (!items_.empty() && !r->points.empty()) {
+                for (const DbPoint& np : r->points) {
+                    const auto old_it = std::ranges::find_if(items_, [&](const Item& old) noexcept { return old.pt.id == np.id; });
+                    if (old_it != items_.end() && old_it->pt.p.m != np.p.m) {
+                        sh_.thumbs.evict(np.id);
+                    }
+                }
+            }
             if (preview_ >= 0) close_preview(false);
             if (menu_open_) close_popups();
             items_.clear();
@@ -979,7 +997,7 @@ public:
         invalidate();
     }
 
-    void on_thumbs() {
+    void on_thumbs(bool should_invalidate = true) {
         if (!target_.ready()) {
             deferred_thumbs_ = true;
             return;
@@ -990,13 +1008,29 @@ public:
         // A full-size decode that lands after the viewer or window closed is not kept around
         const bool keep_preview = should_keep_preview_decode(visible(), fading_out_, preview_);
         if (!keep_preview && previews) sh_.previews.clear();
-        if (thumbs || (previews && keep_preview)) invalidate();
+        if (should_invalidate && (thumbs || (previews && keep_preview))) invalidate();
     }
 
     void on_indexer_changed() {
         sh_.poll_indexer(true);
         sh_.refresh_tags();
         if (visible()) invalidate();
+    }
+
+    /// The database reopened after indexing or was cleared/dropped: refresh the active query so results stay current.
+    void on_database_changed() {
+        sh_.thumbs.clear_failed();
+        if (trim(field_.text).empty()) {
+            results_stale_ = false;
+            return;
+        }
+        if (!visible() || fading_out_ || preview_valid()) {
+            results_stale_ = true;
+            return;
+        }
+        if (debounce_pending_) return;
+        results_stale_ = false;
+        run_search(0);
     }
 
     /// The text model finished (re)loading: a query that failed for the lack of one is run again.
@@ -3062,6 +3096,12 @@ private:
             }
         }
         sync_caret_timer(false);
+        if (restore_focus && results_stale_ && visible() && !fading_out_ && !debounce_pending_ &&
+            !trim(field_.text).empty() && sh_.engine.db_ready()) {
+            results_stale_ = false;
+            run_search(0);
+            return;
+        }
         invalidate();
     }
 
@@ -3347,6 +3387,10 @@ private:
             cv.hit(dest, IdPvImage);
         } else {
             ID2D1Bitmap1* full = sh_.previews.get(it.pt.id);
+            if (!is_video && !full && !sh_.previews.failed(it.pt.id) && !sh_.previews.is_pending(it.pt.id)) {
+                // Self-heal if the shown preview was evicted from the LRU cache or dropped on device reset.
+                sh_.previews.request(it.pt.id, item_path(it), preview_px());
+            }
             ID2D1Bitmap1* bmp = full ? full : sh_.thumbs.get(it.pt.id);
             const bool loading = is_video ? video_.is_loading() : (!full && !sh_.previews.failed(it.pt.id));
             if (bmp) {
@@ -4851,6 +4895,7 @@ private:
     bool debounce_pending_ = false;
     bool searching_ = false;
     bool loading_more_ = false;
+    bool results_stale_ = false;
     bool has_more_ = false;
     bool semantic_ = false;
     double last_ms_ = 0;

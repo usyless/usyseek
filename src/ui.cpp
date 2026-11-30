@@ -284,6 +284,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
                 sh.clear_notification_key("Database", "db-connect");
                 sh.clear_notification_key("Database", "db-job-dropped");
                 sh.refresh_tags(true);
+                if (sh.db_changed) sh.db_changed();
             } else if (!err.empty()) {
                 sh.notify("error", "Database", "Could not open Qdrant Edge database", err, "db-connect");
             }
@@ -297,6 +298,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
                       "), so it was cleared. Please run indexing again to rebuild embeddings. Your manual tags are preserved."),
                       "db-cleared");
             sh.refresh_tags();
+            if (sh.db_changed) sh.db_changed();
             if (sh.redraw_all) sh.redraw_all();
         });
     };
@@ -326,6 +328,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
     sh.open_notifications = [&] { open_settings_tab(2); };
     sh.on_ui_opened = [&] { settings_win.maybe_auto_check_updates(); };
     sh.tags_refreshed = [&] { pill.on_tags_refreshed(); };
+    sh.db_changed = [&] { pill.on_database_changed(); };
     sh.redraw_all = [&] {
         pill.invalidate();
         settings_win.invalidate();

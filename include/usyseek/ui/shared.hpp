@@ -59,7 +59,7 @@ struct Shared {
     std::optional<ThemeSpec> theme_spec_override;
     Engine engine;
     Thumbs thumbs;
-    Thumbs previews{4, true}; // full-size viewer images: the shown one and its neighbours
+    Thumbs previews{8, true}; // full-size viewer images: the shown one and its neighbours
 
     std::vector<TagCount> tags;      // facet counts
     std::optional<uint64_t> db_count;
@@ -88,6 +88,7 @@ struct Shared {
     std::function<void()> settings_changed; // repaint dependants
     std::function<void()> theme_changed;    // re-apply DWM attributes and repaint windows
     std::function<void()> tags_refreshed;
+    std::function<void()> db_changed;
     std::function<void()> redraw_all;
     std::function<void(HWND)> on_drag_paced;
 

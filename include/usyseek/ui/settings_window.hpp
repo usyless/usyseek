@@ -3354,6 +3354,7 @@ private:
                                 }
                                 sh_.poll_indexer();
                                 sh_.refresh_tags();
+                                if (sh_.db_changed) sh_.db_changed();
                                 refresh_db_collections();
                                 if (sh_.redraw_all) sh_.redraw_all();
                             });
@@ -3409,6 +3410,7 @@ private:
                                 if (is_active) {
                                     sh_.poll_indexer();
                                     sh_.refresh_tags();
+                                    if (sh_.db_changed) sh_.db_changed();
                                 }
                                 refresh_db_collections();
                                 if (sh_.redraw_all) sh_.redraw_all();
