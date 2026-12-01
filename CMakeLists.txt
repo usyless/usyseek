@@ -22,7 +22,6 @@ include(CMakeDependentOption)
 include(FetchContent)
 
 ##### Options
-option(USYSEEK_USE_MIMALLOC "Replace default allocator with mimalloc" ON)
 option(USYSEEK_USE_INTERPROCEDURAL_OPTIMIZATION "Enable FLTO/LTCG" ON)
 cmake_dependent_option(USYSEEK_USE_STATIC_MSVCRT
     "Use the static release/debug MSVCRT - or set the flag yourself before including the project" ON
@@ -39,21 +38,13 @@ macro(set_tracked_cache_version VAR_NAME DEFAULT_VAL DOCSTRING)
 endmacro()
 
 set_tracked_cache_version(USYSEEK_USYLIBPP_VERSION "main" "usylibpp git tag/branch")
-set_tracked_cache_version(USYSEEK_GLAZE_VERSION "v9.1.0" "glaze git tag")
-set_tracked_cache_version(USYSEEK_MIMALLOC_VERSION "v3.7.1" "Version (git tag/branch) to use for mimalloc")
 set_tracked_cache_version(USYSEEK_ORT_VERSION "1.32.0" "onnxruntime release")
-set_tracked_cache_version(USYSEEK_EVERYTHING_VERSION "1.5.0.1424b" "Voidtools Everything release")
-set_tracked_cache_version(USYSEEK_SQLITE_VERSION "3540100" "SQLite amalgamation release")
 
 # Status Reports
 if(WIN32)
     message(STATUS "[${PROJECT_NAME}] Using static MSVCRT: ${USYSEEK_USE_STATIC_MSVCRT} (USYSEEK_USE_STATIC_MSVCRT)")
 endif()
 message(STATUS "[${PROJECT_NAME}] Using interprocedural optimization: ${USYSEEK_USE_INTERPROCEDURAL_OPTIMIZATION} (USYSEEK_USE_INTERPROCEDURAL_OPTIMIZATION)")
-message(STATUS "[${PROJECT_NAME}] Using mimalloc: ${USYSEEK_USE_MIMALLOC} (USYSEEK_USE_MIMALLOC)")
-if(USYSEEK_USE_MIMALLOC)
-    message(STATUS "[${PROJECT_NAME}] Using mimalloc version: ${USYSEEK_MIMALLOC_VERSION} (USYSEEK_MIMALLOC_VERSION)")
-endif()
 
 if(USYSEEK_USE_STATIC_MSVCRT)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -95,13 +86,6 @@ usyseek_fetch_archive(onnxruntime-${USYSEEK_ORT_VERSION}
     "https://github.com/microsoft/onnxruntime/releases/download/v${USYSEEK_ORT_VERSION}/onnxruntime-win-x64-${USYSEEK_ORT_VERSION}.zip"
     ORT_EXTRACT_DIR)
 set(ORT_ROOT "${ORT_EXTRACT_DIR}/onnxruntime-win-x64-${USYSEEK_ORT_VERSION}")
-
-# Voidtools Everything - embedded into the indexer like dedupeify
-usyseek_fetch_archive(everything-${USYSEEK_EVERYTHING_VERSION}
-    "https://www.voidtools.com/Everything-${USYSEEK_EVERYTHING_VERSION}.x64.zip"
-    EVERYTHING_DIR)
-file(GLOB EVERYTHING_EXE "${EVERYTHING_DIR}/Everything*.exe")
-list(GET EVERYTHING_EXE 0 EVERYTHING_EXE)
 
 ##### Rust cdylib (qdrant-edge + tokenizers + resvg)
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
@@ -150,6 +134,10 @@ set(USYLIBPP_ENABLE_UI ON CACHE BOOL "" FORCE)
 set(USYLIBPP_ENABLE_WINTOAST OFF CACHE BOOL "" FORCE)
 set(USYLIBPP_ENABLE_VOIDTOOLS_EVERYTHING OFF CACHE BOOL "" FORCE)
 set(USYLIBPP_ENABLE_VOIDTOOLS_EVERYTHING3 ON CACHE BOOL "" FORCE)
+set(USYLIBPP_ENABLE_EVERYTHING_EXE ON CACHE BOOL "" FORCE)
+set(USYLIBPP_ENABLE_SQLITE ON CACHE BOOL "" FORCE)
+set(USYLIBPP_ENABLE_MIMALLOC ON CACHE BOOL "" FORCE)
+set(USYLIBPP_ENABLE_GLAZE ON CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
     usylibpp
@@ -159,32 +147,7 @@ FetchContent_Declare(
     EXCLUDE_FROM_ALL
     SYSTEM
 )
-FetchContent_Declare(
-    glaze
-    GIT_REPOSITORY https://github.com/stephenberry/glaze.git
-    GIT_TAG "${USYSEEK_GLAZE_VERSION}"
-    GIT_SHALLOW TRUE
-    EXCLUDE_FROM_ALL
-    SYSTEM
-)
-FetchContent_Declare(
-    sqlite3
-    URL "https://sqlite.org/2026/sqlite-amalgamation-${USYSEEK_SQLITE_VERSION}.zip"
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(usylibpp glaze sqlite3)
-
-add_library(usyseek_sqlite3 STATIC "${sqlite3_SOURCE_DIR}/sqlite3.c")
-set_target_properties(usyseek_sqlite3 PROPERTIES CXX_SCAN_FOR_MODULES OFF)
-target_include_directories(usyseek_sqlite3 SYSTEM PUBLIC "${sqlite3_SOURCE_DIR}")
-target_compile_definitions(usyseek_sqlite3 PRIVATE
-    SQLITE_THREADSAFE=1
-    SQLITE_DEFAULT_WAL_SYNCHRONOUS=1
-    SQLITE_DQS=0
-)
-if(MSVC)
-    target_compile_options(usyseek_sqlite3 PRIVATE /W0)
-endif()
+FetchContent_MakeAvailable(usylibpp)
 
 ##### Common compile settings
 foreach(_part IN ITEMS MAJOR MINOR PATCH TWEAK)
@@ -204,7 +167,7 @@ target_include_directories(usyseek_common INTERFACE
     "${USYSEEK_GENERATED_DIR}"
 )
 target_include_directories(usyseek_common SYSTEM INTERFACE "${PROJECT_SOURCE_DIR}/3rdparty")
-target_link_libraries(usyseek_common INTERFACE usylibpp::usylibpp glaze::glaze version)
+target_link_libraries(usyseek_common INTERFACE usylibpp::usylibpp version)
 target_compile_definitions(usyseek_common INTERFACE
     WINVER=0x0A00
     _WIN32_WINNT=0x0A00
@@ -233,41 +196,6 @@ if(MSVC)
     )
 endif()
 
-# mimalloc Configuration
-if(USYSEEK_USE_MIMALLOC)
-    target_compile_definitions(usyseek_common INTERFACE
-        USYSEEK_USE_MIMALLOC
-    )
-
-    if(WIN32)
-        if(NOT CMAKE_MSVC_RUNTIME_LIBRARY OR CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
-            message(WARNING "[${PROJECT_NAME}] mimalloc static overloading on Windows requires the static CRT runtime (/MT). Currently CMAKE_MSVC_RUNTIME_LIBRARY is '${CMAKE_MSVC_RUNTIME_LIBRARY}' (defaults to /MD). Set CMAKE_MSVC_RUNTIME_LIBRARY before fetching ${PROJECT_NAME} to 'MultiThreaded' or 'MultiThreaded$<$<CONFIG:Debug>:Debug>' to ensure mimalloc takes precedence over the CRT.")
-        endif()
-    endif()
-
-    set(MI_OVERRIDE ON CACHE BOOL "" FORCE)
-    set(MI_BUILD_OBJECT ON CACHE BOOL "" FORCE)
-    set(MI_BUILD_STATIC OFF CACHE BOOL "" FORCE)
-    set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-    set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-
-    FetchContent_Declare(
-        mimalloc
-        GIT_REPOSITORY https://github.com/microsoft/mimalloc.git
-        GIT_TAG "${USYSEEK_MIMALLOC_VERSION}"
-        EXCLUDE_FROM_ALL
-        SYSTEM
-    )
-    FetchContent_MakeAvailable(mimalloc)
-
-    target_link_libraries(usyseek_common INTERFACE
-        mimalloc-obj
-    )
-    target_sources(usyseek_common INTERFACE
-        $<TARGET_OBJECTS:mimalloc-obj>
-    )
-endif()
-
 ##### usyseek.exe - launcher (tray, hotkey, process supervision)
 add_executable(usyseek WIN32
     src/launcher.cpp
@@ -289,7 +217,6 @@ target_include_directories(usyseek-ui SYSTEM PRIVATE "${ORT_ROOT}/include")
 target_link_libraries(usyseek-ui PRIVATE
     usyseek_common
     usyseek_rust
-    usyseek_sqlite3
     "${ORT_ROOT}/lib/onnxruntime.lib"
     d2d1 dwrite d3d11 d3dcompiler dxgi dxguid dcomp dwmapi windowscodecs mfplat mfuuid
     shell32 shlwapi shcore ole32 oleaut32 user32 gdi32 imm32 uxtheme propsys winhttp version comdlg32 bcrypt
@@ -311,7 +238,6 @@ target_compile_definitions(usyseek-indexer PRIVATE USYSEEK_TARGET_INDEXER)
 target_link_libraries(usyseek-indexer PRIVATE
     usyseek_common
     usyseek_rust
-    usyseek_sqlite3
     windowscodecs mfplat mfreadwrite mfuuid propsys
     shell32 shlwapi ole32 oleaut32 user32
 )
