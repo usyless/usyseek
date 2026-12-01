@@ -1,5 +1,6 @@
 #pragma once
 
+#include "direct_manipulation.hpp"
 #include "gif_player.hpp"
 #include "pagination.hpp"
 #include "shared.hpp"
@@ -30,6 +31,7 @@ public:
     Pill& operator=(Pill&&) = delete;
     ~Pill() {
         stop_workers();
+        direct_manip_.shutdown();
         gif_.shutdown();
         video_.shutdown();
         glass_.release();
@@ -57,6 +59,8 @@ public:
         SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
         apply_window_theme(hwnd_, sh_.theme, true, true);
         if (!target_.attach(sh_.gfx, hwnd_, glass_active())) return false;
+        direct_manip_.set_on_activity([this] { start_anim(); });
+        direct_manip_.init(hwnd_, {.pan_x = false, .pan_y = true, .inertia = true});
         gfx_epoch_ = sh_.gfx.epoch();
         gif_.set_notify(hwnd_, WM_APP_GIF);
         video_.set_notify(hwnd_, WM_APP_VIDEO);
@@ -338,7 +342,7 @@ public:
 
         const float prev_scroll = scroll_;
         const float prev_chip = chip_anim_.value;
-        if (sh_.test_mode || dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.5f ||
+        if (sh_.test_mode || dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.1f ||
             chip_anim_.active() || searching_ || loading_more_ || preview_loading() || glass_scene_needed()) {
             full_dirty_ = true;
         }
@@ -1204,17 +1208,30 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    bool step_anim() noexcept {
+    bool step_anim() {
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
         last_anim_ = now;
         bool moving = false;
+        const DirectManipulationDelta dm = direct_manip_.update();
+        if (dm.dy != 0.0f) {
+            const float s = target_.scale();
+            const float ms = max_scroll();
+            const float next = std::clamp(scroll_ + (dm.dy / s), 0.0f, ms);
+            const bool hit_bound = (next == scroll_) && ((dm.dy < 0.0f && scroll_ <= 0.0f) || (dm.dy > 0.0f && scroll_ >= ms));
+            scroll_ = next;
+            target_scroll_ = next;
+            if (hit_bound && direct_manip_.in_inertia()) {
+                direct_manip_.stop();
+            }
+        }
+        if (direct_manip_.active()) moving = true;
         const float d = target_scroll_ - scroll_;
-        if (std::abs(d) < 0.5f) {
+        if (std::abs(d) < 0.1f) {
             scroll_ = target_scroll_;
         } else {
             scroll_ += d * (1.0f - std::exp(-dt * 22.0f));
-            if (std::abs(target_scroll_ - scroll_) < 0.5f) {
+            if (std::abs(target_scroll_ - scroll_) < 0.1f) {
                 scroll_ = target_scroll_;
             } else {
                 moving = true;
@@ -4150,6 +4167,7 @@ private:
                 break;
             }
             case IdScrollbar:
+                direct_manip_.stop();
                 if (contains(scroll_thumb_, p)) {
                     dragging_scroll_ = true;
                     drag_y_ = p.y;
@@ -4211,15 +4229,17 @@ private:
         open_menu(h->index, p);
     }
 
-    void on_wheel(int delta) {
+    void on_wheel(int delta, LPARAM lp) {
         if (fading_out_) return;
         clear_tooltip_now();
         if (menu_open_) return;
         if (preview_valid()) {
             flush();
             POINT pt{};
-            GetCursorPos(&pt);
-            ScreenToClient(hwnd_, &pt);
+            if (!wheel_client_point(hwnd_, lp, pt)) {
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd_, &pt);
+            }
             const D2D1_POINT_2F cur_p{.x = static_cast<float>(pt.x) / target_.scale(), .y = static_cast<float>(pt.y) / target_.scale()};
             const Hit* h = hit_test(hits_, cur_p);
             const int id = h ? h->id : IdNone;
@@ -4239,8 +4259,13 @@ private:
             }
             return;
         }
-        if (!expanded()) return;
-        if (GetKeyState(VK_CONTROL) < 0 && !drop_open_) {
+        if (!expanded() || drop_open_ || show_help()) return;
+        POINT pt{};
+        if (!wheel_client_point(hwnd_, lp, pt)) return;
+        const float s = target_.scale();
+        const D2D1_POINT_2F p{.x = static_cast<float>(pt.x) / s, .y = static_cast<float>(pt.y) / s};
+        if (!contains(grid().view, p)) return;
+        if (GetKeyState(VK_CONTROL) < 0) {
             grid_wheel_ += delta;
             while (grid_wheel_ >= WHEEL_DELTA) {
                 grid_wheel_ -= WHEEL_DELTA;
@@ -4252,8 +4277,16 @@ private:
             }
             return;
         }
-        target_scroll_ = std::clamp(target_scroll_ - (static_cast<float>(delta) * 0.9f), 0.0f, max_scroll());
-        start_anim();
+        if (max_scroll() <= 0.0f) return;
+        direct_manip_.stop();
+        const float step = static_cast<float>(delta) * 0.9f;
+        if (std::abs(delta) < WHEEL_DELTA) {
+            scroll_ = target_scroll_ = std::clamp(scroll_ - step, 0.0f, max_scroll());
+            invalidate();
+        } else {
+            target_scroll_ = std::clamp(target_scroll_ - step, 0.0f, max_scroll());
+            start_anim();
+        }
     }
 
     void move_focus(int dx, int dy) {
@@ -4559,6 +4592,7 @@ private:
                 resize_pending_ = false;
                 if (wp != SIZE_MINIMIZED) {
                     target_.resize(LOWORD(lp), HIWORD(lp));
+                    direct_manip_.resize(LOWORD(lp), HIWORD(lp));
                     scroll_ = target_scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
                     full_dirty_ = true;
                     render();
@@ -4730,7 +4764,19 @@ private:
                 release_capture_if_owned();
                 return 0;
             case WM_RBUTTONDOWN: on_rbutton_down(to_dip(lp)); return 0;
-            case WM_MOUSEWHEEL: on_wheel(GET_WHEEL_DELTA_WPARAM(wp)); return 0;
+            case DM_POINTERHITTEST:
+                if (direct_manip_.on_pointer_hit_test(wp, [this](POINT pt) {
+                        if (fading_out_ || !expanded() || preview_valid() || menu_open_ || drop_open_ || show_help()) return false;
+                        if (max_scroll() <= 0.0f) return false;
+                        const float s = target_.scale();
+                        const D2D1_POINT_2F dip{.x = static_cast<float>(pt.x) / s, .y = static_cast<float>(pt.y) / s};
+                        return contains(grid().view, dip);
+                    })) {
+                    clear_tooltip_now();
+                    return 0;
+                }
+                break;
+            case WM_MOUSEWHEEL: on_wheel(GET_WHEEL_DELTA_WPARAM(wp), lp); return 0;
             case WM_KEYDOWN:
             case WM_SYSKEYDOWN:
                 if (msg == WM_SYSKEYDOWN && wp == VK_F4) break;
@@ -4843,6 +4889,7 @@ private:
                 if (should_allow_close(false, dragging_out_)) hide();
                 return 0;
             case WM_DESTROY:
+                direct_manip_.shutdown();
                 gif_.set_notify(nullptr, 0);
                 video_.set_notify(nullptr, 0);
                 KillTimer(hwnd_, TIMER_CARET);
@@ -4915,6 +4962,7 @@ private:
     bool selecting_text_ = false;
 
     float scroll_ = 0, target_scroll_ = 0;
+    DirectManipulationScroller direct_manip_;
     float fade_ = 1.0f, target_fade_ = 1.0f;
     BYTE last_alpha_ = 255;
     bool fading_out_ = false;

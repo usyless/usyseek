@@ -1,5 +1,6 @@
 #pragma once
 
+#include "direct_manipulation.hpp"
 #include "shared.hpp"
 #include "textfield.hpp"
 #include "widgets.hpp"
@@ -24,6 +25,7 @@ public:
     ThemeEditorWindow(ThemeEditorWindow&&) = delete;
     ThemeEditorWindow& operator=(ThemeEditorWindow&&) = delete;
     ~ThemeEditorWindow() {
+        direct_manip_.shutdown();
         glass_.release();
         target_.release();
         if (hwnd_) DestroyWindow(hwnd_);
@@ -186,7 +188,7 @@ public:
         const float prev_prad = sw_pill_rad_.value;
         const float prev_adv = sw_adv_.value;
         if (sh_.test_mode || dragging_scroll_ || active_slider_ >= 0 || selecting_text_ ||
-            std::abs(target_scroll_ - scroll_) >= 0.5f ||
+            std::abs(target_scroll_ - scroll_) >= 0.1f ||
             sw_glass_.active() || sw_round_.active() || sw_pill_rad_.active() || sw_adv_.active()) {
             full_dirty_ = true;
         }
@@ -435,6 +437,8 @@ private:
             DestroyWindow(hwnd_);
             return false;
         }
+        direct_manip_.set_on_activity([this] { start_anim(); });
+        direct_manip_.init(hwnd_, {.pan_x = false, .pan_y = true, .inertia = true});
         return true;
     }
 
@@ -1630,6 +1634,7 @@ private:
         }
 
         const D2D1_RECT_F view = D2D1::RectF(0.0f, HEADER_H + 1.0f, sz.width, std::max(HEADER_H + 40.0f, sz.height - FOOTER_H));
+        view_rect_ = view;
         cv.push_clip(view);
 
         const float cw = std::min(720.0f, sz.width - (PAD * 2.0f));
@@ -1715,19 +1720,31 @@ private:
         queue_hover_dirty(pending_dirty_, id, idx, full_dirty_);
     }
 
-    bool step_anim() noexcept {
+    bool step_anim() {
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
         last_anim_ = now;
         const float ms = max_scroll();
+        bool active = false;
+        const DirectManipulationDelta dm = direct_manip_.update();
+        if (dm.dy != 0.0f) {
+            const float s = target_.scale();
+            const float next = std::clamp(scroll_ + (dm.dy / s), 0.0f, ms);
+            const bool hit_bound = (next == scroll_) && ((dm.dy < 0.0f && scroll_ <= 0.0f) || (dm.dy > 0.0f && scroll_ >= ms));
+            scroll_ = next;
+            target_scroll_ = next;
+            if (hit_bound && direct_manip_.in_inertia()) {
+                direct_manip_.stop();
+            }
+        }
+        if (direct_manip_.active()) active = true;
         target_scroll_ = std::clamp(target_scroll_, 0.0f, ms);
         const float diff = target_scroll_ - scroll_;
-        bool active = false;
-        if (std::abs(diff) < 0.5f) {
+        if (std::abs(diff) < 0.1f) {
             scroll_ = target_scroll_;
         } else {
             scroll_ = std::clamp(scroll_ + (diff * (1.0f - std::exp(-dt * 22.0f))), 0.0f, ms);
-            if (std::abs(target_scroll_ - scroll_) < 0.5f) {
+            if (std::abs(target_scroll_ - scroll_) < 0.1f) {
                 scroll_ = target_scroll_;
             } else {
                 active = true;
@@ -1962,6 +1979,7 @@ private:
                 hide(true);
                 return;
             case IdScrollbar:
+                direct_manip_.stop();
                 if (contains(scroll_thumb_, p)) {
                     dragging_scroll_ = true;
                     drag_y_ = p.y;
@@ -2131,6 +2149,7 @@ private:
                 } else {
                     sync_live_timers();
                     target_.resize(LOWORD(lp), HIWORD(lp));
+                    direct_manip_.resize(LOWORD(lp), HIWORD(lp));
                     scroll_ = target_scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
                     full_dirty_ = true;
                     render();
@@ -2329,10 +2348,33 @@ private:
                 dragging_scroll_ = false;
                 selecting_text_ = false;
                 return 0;
-            case WM_MOUSEWHEEL:
-                target_scroll_ = std::clamp(target_scroll_ - (GET_WHEEL_DELTA_WPARAM(wp) * 0.9f), 0.0f, max_scroll());
-                start_anim();
+            case DM_POINTERHITTEST:
+                if (direct_manip_.on_pointer_hit_test(wp, [this](POINT pt) {
+                        const float s = target_.scale();
+                        const D2D1_POINT_2F dip{.x = static_cast<float>(pt.x) / s, .y = static_cast<float>(pt.y) / s};
+                        return max_scroll() > 0.0f && contains(view_rect_, dip);
+                    })) {
+                    return 0;
+                }
+                break;
+            case WM_MOUSEWHEEL: {
+                POINT pt{};
+                if (!wheel_client_point(hwnd_, lp, pt)) return 0;
+                const float s = target_.scale();
+                const D2D1_POINT_2F p{.x = static_cast<float>(pt.x) / s, .y = static_cast<float>(pt.y) / s};
+                if (!contains(view_rect_, p) || max_scroll() <= 0.0f) return 0;
+                direct_manip_.stop();
+                const int raw = GET_WHEEL_DELTA_WPARAM(wp);
+                const float step = static_cast<float>(raw) * 0.9f;
+                if (std::abs(raw) < WHEEL_DELTA) {
+                    scroll_ = target_scroll_ = std::clamp(scroll_ - step, 0.0f, max_scroll());
+                    invalidate();
+                } else {
+                    target_scroll_ = std::clamp(target_scroll_ - step, 0.0f, max_scroll());
+                    start_anim();
+                }
                 return 0;
+            }
             case WM_KEYDOWN:
             case WM_SYSKEYDOWN:
                 if (msg == WM_SYSKEYDOWN && wp == VK_F4) break;
@@ -2388,6 +2430,7 @@ private:
                 if (should_allow_close(in_modal_)) hide(true);
                 return 0;
             case WM_DESTROY:
+                direct_manip_.shutdown();
                 KillTimer(hwnd_, TIMER_CARET);
                 KillTimer(hwnd_, TIMER_GLASS);
                 KillTimer(hwnd_, TIMER_DEVICE);
@@ -2428,6 +2471,8 @@ private:
 
     float scroll_ = 0.0f;
     float target_scroll_ = 0.0f;
+    D2D1_RECT_F view_rect_{};
+    DirectManipulationScroller direct_manip_;
     float content_h_ = 0.0f;
     std::chrono::steady_clock::time_point last_anim_ = std::chrono::steady_clock::now();
     bool dragging_scroll_ = false;
