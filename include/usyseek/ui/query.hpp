@@ -28,6 +28,7 @@ namespace usyseek::ui {
 //   similar:<path>     visually similar to an indexed file
 //   name:x             file name contains (prefix tokens)
 //   dir:<path> / a bare path   restrict to a folder (recursive)
+//   -dir:<path> / !dir:<path>  exclude a folder (recursive)
 //   type:image|video
 // ---------------------------------------------------------------------------------------------
 
@@ -36,13 +37,14 @@ struct ParsedQuery {
     std::vector<std::string> tags;
     std::vector<std::string> not_tags;
     std::vector<std::string> dirs;
+    std::vector<std::string> not_dirs;
     std::vector<std::string> names;
     std::optional<std::wstring> similar;
     std::optional<int> kind;
     std::optional<std::wstring> unknown_type;
 
     [[nodiscard]] bool empty() const noexcept {
-        return text.empty() && tags.empty() && not_tags.empty() && dirs.empty() && names.empty() && !similar && !kind && !unknown_type;
+        return text.empty() && tags.empty() && not_tags.empty() && dirs.empty() && not_dirs.empty() && names.empty() && !similar && !kind && !unknown_type;
     }
 };
 
@@ -95,8 +97,8 @@ namespace detail {
 }
 
 [[nodiscard]] inline bool is_modifier_prefix(std::wstring_view s) noexcept {
-    static constexpr std::array<std::wstring_view, 8> MODIFIERS = {
-        L"similar:", L"-tag:", L"!tag:", L"tag:", L"name:", L"type:", L"dir:", L"in:",
+    static constexpr std::array<std::wstring_view, 12> MODIFIERS = {
+        L"similar:", L"-tag:", L"!tag:", L"tag:", L"name:", L"type:", L"-dir:", L"!dir:", L"dir:", L"-in:", L"!in:", L"in:",
     };
     return std::ranges::any_of(MODIFIERS, [s](std::wstring_view m) noexcept {
         return starts_with_ascii_ci(s, m);
@@ -191,6 +193,13 @@ namespace detail {
                 out.kind = 1;
             } else if (!v.empty()) {
                 out.unknown_type = v;
+            }
+            continue;
+        }
+        if (starts(L"-dir:") || starts(L"!dir:") || starts(L"-in:") || starts(L"!in:")) {
+            const size_t off = (starts(L"-dir:") || starts(L"!dir:")) ? 5 : 4;
+            if (const auto d = detail::normalise_dir_wide(read_path_value(i + off)); !d.empty()) {
+                out.not_dirs.push_back(to_utf8(d));
             }
             continue;
         }

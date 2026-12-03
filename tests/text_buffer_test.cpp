@@ -159,6 +159,23 @@ void run_text_buffer_tests() {
         CHECK(tb.text.empty());
     }
 
+    // Paste immediately after typing is its own undo chunk (and typing after paste is separate too)
+    {
+        TextBuffer tb;
+        type_str(tb, L"hello");
+        CHECK(tb.replace_selection(L"world"));
+        CHECK(tb.text == L"helloworld");
+        type_str(tb, L"!");
+        CHECK(tb.text == L"helloworld!");
+
+        CHECK(tb.undo());
+        CHECK(tb.text == L"helloworld");
+        CHECK(tb.undo());
+        CHECK(tb.text == L"hello");
+        CHECK(tb.undo());
+        CHECK(tb.text.empty());
+    }
+
     // Undo capacity limit
     {
         TextBuffer tb;

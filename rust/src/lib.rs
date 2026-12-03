@@ -379,7 +379,7 @@ fn field_match(field: &str, m: Match) -> Result<Condition, String> {
 }
 
 /// Filter description:
-/// { "kind": 0|1, "tags_all": [..], "tags_none": [..], "dirs": [..] (any), "names": [..] (all, prefix text) }
+/// { "kind": 0|1, "tags_all": [..], "tags_none": [..], "dirs": [..] (any), "dirs_none": [..], "names": [..] (all, prefix text) }
 fn build_filter(f: Option<&Json>) -> Result<Option<Filter>, String> {
     let Some(f) = f else { return Ok(None) };
     let mut must: Vec<Condition> = Vec::new();
@@ -415,6 +415,18 @@ fn build_filter(f: Option<&Json>) -> Result<Option<Filter>, String> {
         && arr.iter().any(|s| s.as_str().is_some())
     {
         must.push(field_match(
+            F_ANCESTORS,
+            Match::new_any(AnyVariants::Strings(
+                arr.iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect(),
+            )),
+        )?);
+    }
+    if let Some(arr) = f.get("dirs_none").and_then(|x| x.as_array())
+        && arr.iter().any(|s| s.as_str().is_some())
+    {
+        must_not.push(field_match(
             F_ANCESTORS,
             Match::new_any(AnyVariants::Strings(
                 arr.iter()

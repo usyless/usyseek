@@ -73,7 +73,7 @@ void test_basic_modifiers() {
 
 void test_whitespace_and_empty_values() {
     {
-        const ParsedQuery q = parse_query(L"tag: -tag: !tag: name: type: dir: in: similar:");
+        const ParsedQuery q = parse_query(L"tag: -tag: !tag: name: type: dir: in: -dir: !dir: -in: !in: similar:");
         CHECK(q.empty());
     }
     {
@@ -114,6 +114,13 @@ void test_dir_and_bare_path_parsing() {
         CHECK(q.dirs == (std::vector<std::string>{"c:\\my photos"}));
         CHECK(q.text == L"sunset");
         CHECK(q.kind.has_value() && *q.kind == 1);
+    }
+    {
+        // Excluded dirs (-dir:, !dir:, -in:, !in:) quoted and unquoted with spaces
+        const ParsedQuery q = parse_query(L"sunset -dir:\"C:\\My Photos\\Temp\" !dir:D:\\Cache Files -in:E:/Scratch/ type:image");
+        CHECK(q.text == L"sunset");
+        CHECK(q.not_dirs == (std::vector<std::string>{"c:\\my photos\\temp", "d:\\cache files", "e:\\scratch"}));
+        CHECK(q.kind.has_value() && *q.kind == 0);
     }
     {
         // Bare path followed by trailing modifiers

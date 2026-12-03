@@ -1622,7 +1622,7 @@ private:
         if (glass) {
             if (!glass_.draw_desktop_glass(sh_.desktop_dupl, cv, target_, sh_.gfx, hwnd_,
                                            D2D1::RectF(0.0f, 0.0f, sz.width, sz.height),
-                                           make_desktop_glass_style(cv.theme(), 0.0f, true))) {
+                                           make_desktop_glass_style(cv.theme(), 0.0f, true, cv.theme().settings_bg_alpha))) {
                 cv.fill(D2D1::RectF(0.0f, 0.0f, sz.width, sz.height), with_alpha(cv.theme().bg, cv.theme().settings_bg_alpha));
             }
         } else {

@@ -215,6 +215,12 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
     if (!sh.test_mode) {
         sh.reload_notifications(true);
         sh.update_state = load_update_state();
+        if (!sh.has_update_available() &&
+            std::ranges::any_of(sh.notifications, [](const Notification& n) {
+                return n.source == "Updates" && n.key == "app-update";
+            })) {
+            sh.clear_notification_key("Updates", "app-update");
+        }
     }
     if (!sh.gfx.init()) {
         MessageBoxW(nullptr, L"Failed to initialize Direct3D / Direct2D graphics.", APP_NAME, MB_ICONERROR | MB_OK);

@@ -854,8 +854,9 @@ private:
         f.tags_all = q.tags;
         f.tags_none = q.not_tags;
         f.dirs = q.dirs;
+        f.dirs_none = q.not_dirs;
         f.names = q.names;
-        const bool has_filter = f.kind || !f.tags_all.empty() || !f.tags_none.empty() || !f.dirs.empty() || !f.names.empty();
+        const bool has_filter = f.kind || !f.tags_all.empty() || !f.tags_none.empty() || !f.dirs.empty() || !f.dirs_none.empty() || !f.names.empty();
         static constexpr std::array<std::string_view, 9> fields = {"p", "n", "k", "m", "s", "w", "h", "d", "t"};
         static constexpr std::array<std::string_view, 1> kind_field = {"k"};
         const std::string& coll = s.model_name;

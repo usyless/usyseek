@@ -2944,7 +2944,8 @@ private:
     DesktopDuplicator* drag_dupl_ = nullptr; // set while this window holds a duplicator drag
 };
 
-[[nodiscard]] inline GlassStyle make_desktop_glass_style(const Theme& t, float corner_radius, bool fullscreen = false) noexcept {
+[[nodiscard]] inline GlassStyle make_desktop_glass_style(const Theme& t, float corner_radius, bool fullscreen = false,
+                                                         std::optional<float> bg_alpha = std::nullopt) noexcept {
     GlassStyle s;
     s.blur_std_dev = t.glass.blur;
     s.corner_radius = fullscreen ? 0.0f : corner_radius;
@@ -2964,7 +2965,7 @@ private:
     s.glare_convergence = 58.0f;
     s.glare_opposite_factor = 72.0f;
     s.glare_angle_deg = t.glass.glare_angle;
-    s.tint = with_alpha(t.bg, t.pill_bg_alpha);
+    s.tint = with_alpha(t.bg, bg_alpha.value_or(t.pill_bg_alpha));
     return s;
 }
 

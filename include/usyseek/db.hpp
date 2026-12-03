@@ -75,6 +75,7 @@ struct DbFilter {
     std::vector<std::string> tags_all;
     std::vector<std::string> tags_none;
     std::vector<std::string> dirs;
+    std::vector<std::string> dirs_none;
     std::vector<std::string> names;
 };
 
