@@ -88,10 +88,10 @@ To avoid the massive idle resource consumption common to AI and Electron-based d
 - **Fullscreen Mode**: Expand instantly from the pill into an immersive edge-to-edge media exploration view.
 - **Uniform 16:10 Previews**: Crisp, uniform aspect ratio media cards with pinned bottom metadata (dimensions, file size, duration, and tags).
 - **Find Similar (Visual Cosine Search)**: Click the "Similar" button on any image or video card to search your library for visually and semantically related items.
-- **Interactive Media Previews**: Supports video and animated GIF playback directly in previews with seek controls, volume adjustment, and image/preview zooming.
+- **Interactive Media Previews**: Supports video and animated GIF playback directly in previews with seek controls, volume adjustment, and smooth image/preview zooming.
 - **Search History & Default Open Mode**: Navigate previous queries with text box history, and choose whether the app opens in Pill or Fullscreen mode by default.
 - **Themes & Liquid Glass**: Customize the interface with 9 built-in themes (including **Liquid Glass** and **Liquid Glass Rounder** with multi-monitor & DPI-aware live desktop refraction) or build your own in the **Theme Editor**.
-- **Directory Path Scoping**: Filter searches to specific folders or parent directories using `dir:...` or path autocompletion.
+- **Directory Path Scoping & Exclusion**: Filter searches to specific folders or parent directories using `dir:...` (or path autocompletion), and exclude directories with `-dir:...` / `!dir:...` or quick-exclude from results.
 - **Media Kind Filters**: Filter seamlessly between All, Images, or Videos.
 
 ### 🏷️ Interactive Tagging System
