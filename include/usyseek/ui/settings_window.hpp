@@ -343,6 +343,7 @@ private:
         IdTestNotif,
         IdClearAllNotifs,
         IdDismissNotif,
+        IdOpenUpdateAbout,
         IdScopeAll,
         IdScopeCustom,
         IdAddInclude,
@@ -365,6 +366,7 @@ private:
         IdIdleStep,
         IdThumbFit,
         IdThumbDblClick,
+        IdPreviewWheelZoom,
         IdThemeChip,
         IdNewTheme,
         IdDuplicateTheme,
@@ -782,6 +784,7 @@ private:
             case IdDeleteModelDisabled: return L"Stop indexing before deleting the active model";
             case IdInstallUpdateDisabled: return L"Stop indexing before installing an update";
             case IdDismissNotif: return L"Dismiss notification";
+            case IdOpenUpdateAbout: return L"Open About to download and install this update";
             default: return nullptr;
         }
     }
@@ -916,15 +919,24 @@ private:
 
             const D2D1_RECT_F r = rect(x, y, w, card_h);
             const float nrad = cv.theme().card_radius;
+            const bool is_update_notif = n.source == "Updates" && n.key == "app-update";
+            const float card_ha = is_update_notif ? hover_alpha(IdOpenUpdateAbout, static_cast<int>(i)) : 0.0f;
             if (is_liquid_glass(cv.theme())) {
                 const bool dark = cv.theme().dark_mode;
-                draw_glass_box(cv, r, nrad,
-                               is_err ? with_alpha(cv.theme().error, 0.16f) : with_alpha(cv.theme().surface, dark ? 0.34f : 0.46f),
-                               with_alpha(col, is_err ? 0.55f : 0.45f));
+                const D2D1_COLOR_F glass_fill = is_err
+                    ? with_alpha(cv.theme().error, 0.16f)
+                    : with_alpha(lerp_color(cv.theme().surface, cv.theme().surface_high, card_ha),
+                                 dark ? lerp(0.34f, 0.46f, card_ha) : lerp(0.46f, 0.58f, card_ha));
+                draw_glass_box(cv, r, nrad, glass_fill,
+                               with_alpha(col, is_err ? 0.55f : lerp(0.45f, 0.80f, card_ha)));
             } else {
-                cv.fill_round(r, nrad, with_alpha(is_err ? cv.theme().error_container : cv.theme().surface, is_err ? 0.20f : 0.90f));
-                cv.stroke_round(r, nrad, with_alpha(col, is_err ? 0.45f : 0.35f));
+                const D2D1_COLOR_F bg = is_err
+                    ? with_alpha(cv.theme().error_container, 0.20f)
+                    : with_alpha(lerp_color(cv.theme().surface, cv.theme().surface_high, card_ha), lerp(0.90f, 0.98f, card_ha));
+                cv.fill_round(r, nrad, bg);
+                cv.stroke_round(r, nrad, with_alpha(col, is_err ? 0.45f : lerp(0.35f, 0.75f, card_ha)));
             }
+            if (is_update_notif) cv.hit(r, IdOpenUpdateAbout, static_cast<int>(i));
 
             cv.icon(is_err ? glyph::warning : (is_info ? glyph::tag : glyph::warning),
                     rect(lx, y + 14.0f, 20.0f, 16.0f), col, Font::IconSmall);
@@ -1916,6 +1928,16 @@ private:
                 draw_button(cv, r, glyph::zoom, L"Open preview", IdThumbDblClick, static_cast<int>(ThumbDblClick::Preview), dbl_preview ? 1 : 0);
             });
 
+            const bool wheel_zoom = sh_.settings.preview_wheel_zoom;
+            Flow preview_wheel{8.0f, 8.0f};
+            flow_text(cv, preview_wheel, L"Preview scroll wheel:", Font::SmallSemi, cv.theme().on_surface_variant, rw, 32.0f);
+            preview_wheel.add(button_width(cv, L"Switch previews (Ctrl zooms)", false, 200.0f), 32.0f, [&](D2D1_RECT_F r) {
+                draw_button(cv, r, 0, L"Switch previews (Ctrl zooms)", IdPreviewWheelZoom, 0, !wheel_zoom ? 1 : 0);
+            });
+            preview_wheel.add(button_width(cv, L"Zoom image (Ctrl switches)", false, 190.0f), 32.0f, [&](D2D1_RECT_F r) {
+                draw_button(cv, r, 0, L"Zoom image (Ctrl switches)", IdPreviewWheelZoom, 1, wheel_zoom ? 1 : 0);
+            });
+
             // The launcher could not register the shortcut: say so here instead of leaving a dead key
             const bool hotkey_warn = sh_.hotkey_unavailable() && !recording_hotkey_;
             const std::wstring hotkey_msg = ulp::str::concat_strings(
@@ -1929,7 +1951,8 @@ private:
             const float options_y = options_line_y + 10.0f;
             const float thumbs_y = options_y + options.height(rw) + 16.0f;
             const float dblclick_y = thumbs_y + thumbs.height(rw) + 10.0f;
-            const float h = dblclick_y + dblclick.height(rw) + 16.0f - y;
+            const float preview_wheel_y = dblclick_y + dblclick.height(rw) + 10.0f;
+            const float h = preview_wheel_y + preview_wheel.height(rw) + 16.0f - y;
             const float next_y = card_begin(cv, x, y, w, h);
 
             const D2D1_RECT_F side = draw_header(cv, lx, y, rw, hd);
@@ -1940,6 +1963,7 @@ private:
             options.draw(lx, options_y, rw);
             thumbs.draw(lx, thumbs_y, rw);
             dblclick.draw(lx, dblclick_y, rw);
+            preview_wheel.draw(lx, preview_wheel_y, rw);
             y = next_y;
         }
 
@@ -3327,6 +3351,9 @@ private:
                     sh_.dismiss_notification(sh_.notifications[static_cast<size_t>(idx)].id);
                 }
                 break;
+            case IdOpenUpdateAbout:
+                set_tab(3);
+                return;
             case IdToggleIndex:
                 if (sh_.indexer_running) {
                     if (!sh_.indexer_stopping) {
@@ -3688,6 +3715,11 @@ private:
                 break;
             case IdThumbDblClick:
                 sh_.settings.thumb_dblclick = idx == static_cast<int>(ThumbDblClick::Preview) ? "preview" : "open";
+                sh_.save();
+                if (sh_.redraw_all) sh_.redraw_all();
+                break;
+            case IdPreviewWheelZoom:
+                sh_.settings.preview_wheel_zoom = (idx == 1);
                 sh_.save();
                 if (sh_.redraw_all) sh_.redraw_all();
                 break;

@@ -1350,7 +1350,9 @@ private:
             case IdPvClose: title = L"Close preview (Esc)"; return true;
             case IdPvZoomReset:
                 title = L"Reset image zoom (0)";
-                subtitle = L"Ctrl+Wheel or +/- to zoom  •  Drag to pan";
+                subtitle = sh_.settings.preview_wheel_zoom
+                    ? L"Wheel or +/- to zoom  •  Ctrl+Wheel to switch  •  Drag to pan"
+                    : L"Ctrl+Wheel or +/- to zoom  •  Drag to pan";
                 return true;
             case IdPvPath:
                 if (preview_valid()) {
@@ -2088,8 +2090,18 @@ private:
         if (cv.intersects_clip(g.view, 1.0f)) {
             const int first_vis = std::max(0, first_row * g.cols);
             const int last_vis = std::min<int>(static_cast<int>(items_.size()), (last_row + 1) * g.cols);
+            vis_cards_.clear();
             for (int i = first_vis; i < last_vis; ++i) {
-                if (cv.intersects_clip(card_rect(g, i), 2.0f)) draw_card(cv, g, i);
+                if (cv.intersects_clip(card_rect(g, i), 2.0f)) vis_cards_.push_back(i);
+            }
+            if (!vis_cards_.empty()) {
+                const ThumbFit fit = parse_thumb_fit(sh_.settings.thumb_fit);
+                const bool dbl_preview = parse_thumb_dblclick(sh_.settings.thumb_dblclick) == ThumbDblClick::Preview;
+                // Group visible cards by primitive type so D2D can coalesce geometry, bitmap, and glyph batches.
+                for (const int i : vis_cards_) draw_card_base(cv, g, i, fit);
+                for (const int i : vis_cards_) draw_card_thumb(cv, g, i, fit);
+                for (const int i : vis_cards_) draw_card_chrome(cv, g, i);
+                for (const int i : vis_cards_) draw_card_text(cv, g, i, dbl_preview);
             }
             // Request visible thumbnails last so they're served first (LIFO); skip when drawing a dirty rect
             if (!cv.has_dirty_clip()) {
@@ -2141,8 +2153,8 @@ private:
         return card_hover_.alpha(IdCard, i);
     }
 
-    void draw_card(Canvas& cv, const Grid& g, int i) {
-        Item& it = items_[i];
+    void draw_card_base(Canvas& cv, const Grid& g, int i, ThumbFit fit) {
+        const Item& it = items_[i];
         const D2D1_RECT_F r = card_rect(g, i);
         const float ha = card_hover_alpha(i);
         const bool sel = selected_.contains(it.pt.id);
@@ -2172,31 +2184,47 @@ private:
         }
         cv.hit(r, IdCard, i);
 
-        // Thumbnail (cropped or letterboxed through a reusable bitmap brush so the corners stay rounded)
         const D2D1_RECT_F tr = cv.snap(rect(r.left + 6, r.top + 6, g.card_w - 12, g.thumb_h));
-        if (ID2D1Bitmap1* bmp = sh_.thumbs.get(it.pt.id)) {
-            const ThumbFit fit = parse_thumb_fit(sh_.settings.thumb_fit);
+        if (sh_.thumbs.get(it.pt.id)) {
             if (fit == ThumbFit::Contain) {
                 cv.fill_round(tr, trad, glass_ui ? with_alpha(cv.theme().surface_lowest, dark ? 0.24f : 0.35f) : cv.theme().surface_lowest);
             }
-            cv.fill_bitmap_round(bmp, tr, trad, fit);
         } else {
             cv.fill_round(tr, trad, with_alpha(cv.theme().surface_highest, glass_ui ? (dark ? 0.24f : 0.36f) : 0.6f));
-            cv.icon(it.pt.p.k == 1 ? glyph::video : glyph::photo, tr, with_alpha(cv.theme().outline, 0.6f), Font::IconLarge);
         }
 
+        const float lx = r.left + 12.0f;
+        const float rw = g.card_w - 24.0f;
+        const float div_y = tr.bottom + 80.0f;
+        cv.hline(lx, lx + rw, div_y, with_alpha(cv.theme().outline_variant, 0.6f));
+    }
+
+    void draw_card_thumb(Canvas& cv, const Grid& g, int i, ThumbFit fit) {
+        const Item& it = items_[i];
+        ID2D1Bitmap1* bmp = sh_.thumbs.get(it.pt.id);
+        if (!bmp) return;
+        const D2D1_RECT_F r = card_rect(g, i);
+        const D2D1_RECT_F tr = cv.snap(rect(r.left + 6, r.top + 6, g.card_w - 12, g.thumb_h));
+        cv.fill_bitmap_round(bmp, tr, cv.theme().thumb_radius, fit);
+    }
+
+    void draw_card_chrome(Canvas& cv, const Grid& g, int i) {
+        const Item& it = items_[i];
+        const D2D1_RECT_F r = card_rect(g, i);
+        const float ha = card_hover_alpha(i);
+        const bool glass_ui = is_liquid_glass(cv.theme());
+        const bool dark = cv.theme().dark_mode;
+        const D2D1_RECT_F tr = cv.snap(rect(r.left + 6, r.top + 6, g.card_w - 12, g.thumb_h));
+
         if (it.pt.p.k == 1) {
-            const std::wstring_view dur = it.duration_w;
-            const float dw = cv.measure(dur, Font::Caption);
+            const float dw = cv.measure(it.duration_w, Font::Caption);
             const D2D1_RECT_F b = rect(tr.right - dw - 34, tr.bottom - 30, dw + 26, 22);
             cv.fill_round(b, std::min(11.0f, offset_radius(cv.theme().button_radius, 1.0f)), hex(0x000000, 0.62f));
-            cv.icon(glyph::play, rect(b.left + 6, b.top, 14, 22), hex(0xffffff), Font::IconSmall);
-            cv.text(dur, rect(b.left + 21, b.top, dw + 2, 22), Font::Caption, hex(0xffffff));
         }
         if (ha > 0.002f) {
             const Canvas::ScopedOpacity op{cv, ha};
             const float ob_rad = std::min(14.0f, offset_radius(cv.theme().button_radius, 4.0f));
-            const auto overlay_btn = [&](float x, wchar_t g, int id) {
+            const auto overlay_btn_bg = [&](float x, int id) {
                 const D2D1_RECT_F sb = rect(x, tr.top + 8, 28, 28);
                 const float ba = hover_.alpha(id, i);
                 if (glass_ui) {
@@ -2205,17 +2233,69 @@ private:
                     const D2D1_COLOR_F obd = lerp_color(with_alpha(hex(0xffffff), 0.38f),
                                                         with_alpha(cv.theme().primary, 0.72f), ba);
                     draw_glass_box(cv, sb, ob_rad, obg, obd, 1.0f, dark ? 0.24f : 0.44f);
-                    cv.icon(g, sb, lerp_color(hex(0xffffff), cv.theme().primary, ba), Font::IconSmall);
                 } else {
                     cv.fill_round(sb, ob_rad, lerp_color(hex(0x000000, 0.55f), with_alpha(cv.theme().surface_high, 0.95f), ba));
-                    cv.icon(g, sb, lerp_color(hex(0xffffff), cv.theme().primary, ba), Font::IconSmall);
                 }
                 cv.hit(sb, id, i);
             };
-            overlay_btn(tr.right - 36, glyph::similar, IdSimilar);
-            const wchar_t card_btn_glyph =
-                (parse_thumb_dblclick(sh_.settings.thumb_dblclick) == ThumbDblClick::Preview) ? glyph::open : glyph::zoom;
-            overlay_btn(tr.right - 70, card_btn_glyph, IdCardPreview);
+            overlay_btn_bg(tr.right - 36, IdSimilar);
+            overlay_btn_bg(tr.right - 70, IdCardPreview);
+        }
+
+        // Tag chip pills and dots (labels drawn in draw_card_text)
+        const float lx = r.left + 12.0f;
+        const float rw = g.card_w - 24.0f;
+        const float tag_y = tr.bottom + 52.0f;
+        float tx = lx;
+        size_t shown = 0;
+        for (const auto& t : it.tags_w) {
+            const float w = cv.measure(t, Font::Caption) + 23.0f;
+            if (tx + w > lx + rw - 34.0f && shown < it.tags_w.size()) break;
+            const D2D1_COLOR_F col = cv.tag_color(it.pt.p.t[shown]);
+            const D2D1_RECT_F chip_r = rect(tx, tag_y, w, 20.0f);
+            cv.fill_round(chip_r, 10.0f, with_alpha(col, 0.13f));
+            cv.stroke_round(chip_r, 10.0f, with_alpha(col, 0.38f));
+            cv.fill_circle({.x = tx + 10.0f, .y = tag_y + 10.0f}, 2.5f, col);
+            cv.hit(chip_r, IdTagChip, i);
+            tx += w + 5.0f;
+            ++shown;
+        }
+        if (shown < it.tags_w.size()) {
+            std::array<wchar_t, 16> more_buf; // NOLINT(cppcoreguidelines-pro-type-member-init)
+            const int more_len = swprintf_s(more_buf.data(), more_buf.size(), L"+%zu", it.tags_w.size() - shown);
+            const std::wstring_view more{more_buf.data(), more_len > 0 ? static_cast<size_t>(more_len) : 0u};
+            const float w = cv.measure(more, Font::Caption) + 12.0f;
+            const D2D1_RECT_F mr = rect(tx, tag_y, w, 20.0f);
+            cv.fill_round(mr, 10.0f, with_alpha(cv.theme().on_surface, 0.08f));
+            cv.hit(mr, IdCardMoreTags, i);
+        }
+    }
+
+    void draw_card_text(Canvas& cv, const Grid& g, int i, bool dbl_preview) {
+        Item& it = items_[i];
+        const D2D1_RECT_F r = card_rect(g, i);
+        const float ha = card_hover_alpha(i);
+        const D2D1_RECT_F tr = cv.snap(rect(r.left + 6, r.top + 6, g.card_w - 12, g.thumb_h));
+
+        if (!sh_.thumbs.get(it.pt.id)) {
+            cv.icon(it.pt.p.k == 1 ? glyph::video : glyph::photo, tr, with_alpha(cv.theme().outline, 0.6f), Font::IconLarge);
+        }
+        if (it.pt.p.k == 1) {
+            const std::wstring_view dur = it.duration_w;
+            const float dw = cv.measure(dur, Font::Caption);
+            const D2D1_RECT_F b = rect(tr.right - dw - 34, tr.bottom - 30, dw + 26, 22);
+            cv.icon(glyph::play, rect(b.left + 6, b.top, 14, 22), hex(0xffffff), Font::IconSmall);
+            cv.text(dur, rect(b.left + 21, b.top, dw + 2, 22), Font::Caption, hex(0xffffff));
+        }
+        if (ha > 0.002f) {
+            const Canvas::ScopedOpacity op{cv, ha};
+            const auto overlay_btn_icon = [&](float x, wchar_t gl, int id) {
+                const D2D1_RECT_F sb = rect(x, tr.top + 8, 28, 28);
+                const float ba = hover_.alpha(id, i);
+                cv.icon(gl, sb, lerp_color(hex(0xffffff), cv.theme().primary, ba), Font::IconSmall);
+            };
+            overlay_btn_icon(tr.right - 36, glyph::similar, IdSimilar);
+            overlay_btn_icon(tr.right - 70, dbl_preview ? glyph::open : glyph::zoom, IdCardPreview);
         }
 
         float y = tr.bottom + 10.0f;
@@ -2234,14 +2314,13 @@ private:
         if (cv.measure(it.dir, Font::MonoSmall) > rw) cv.hit(dir_r, IdCardDir, i);
         y += 22.0f;
 
-        // Tags (single line, +N overflow)
         float tx = lx;
         size_t shown = 0;
         for (const auto& t : it.tags_w) {
-            const float w = cv.measure(t, Font::Caption) + 23.0f;
+            const float tw = cv.measure(t, Font::Caption);
+            const float w = tw + 23.0f;
             if (tx + w > lx + rw - 34.0f && shown < it.tags_w.size()) break;
-            draw_tag_chip(cv, tx, y, t, cv.tag_color(it.pt.p.t[shown]));
-            cv.hit(rect(tx, y, w, 20.0f), IdTagChip, i);
+            cv.text(t, rect(tx + 16.0f, y, tw + 2.0f, 20.0f), Font::Caption, cv.tag_color(it.pt.p.t[shown]));
             tx += w + 5.0f;
             ++shown;
         }
@@ -2250,14 +2329,9 @@ private:
             const int more_len = swprintf_s(more_buf.data(), more_buf.size(), L"+%zu", it.tags_w.size() - shown);
             const std::wstring_view more{more_buf.data(), more_len > 0 ? static_cast<size_t>(more_len) : 0u};
             const float w = cv.measure(more, Font::Caption) + 12.0f;
-            const D2D1_RECT_F mr = rect(tx, y, w, 20.0f);
-            cv.fill_round(mr, 10.0f, with_alpha(cv.theme().on_surface, 0.08f));
-            cv.text(more, mr, Font::Caption, cv.theme().on_surface_variant, Align::Center);
-            cv.hit(mr, IdCardMoreTags, i);
+            cv.text(more, rect(tx, y, w, 20.0f), Font::Caption, cv.theme().on_surface_variant, Align::Center);
         }
-        y += 28.0f;
-        cv.hline(lx, lx + rw, y, with_alpha(cv.theme().outline_variant, 0.6f));
-        y += 8.0f;
+        y += 36.0f;
         cv.text(it.meta, rect(lx, y, rw * 0.62f, 18.0f), Font::MonoSmall, cv.theme().on_surface_variant);
         cv.text(it.date, rect(lx + (rw * 0.5f), y, rw * 0.5f, 18.0f), Font::Caption, cv.theme().outline, Align::Right);
     }
@@ -3626,10 +3700,12 @@ private:
             }
         }
         pv_media_rect_ = media_dirty;
-        if (custom_frame) cv.pop_round_clip(scene_clipped);
-        if (glass_active()) glass_.end_scene(target_);
-
-        const bool overlay_clipped = custom_frame && cv.push_round_clip(bounds, outer_r);
+        bool overlay_clipped = scene_clipped;
+        if (glass_active()) {
+            if (custom_frame) cv.pop_round_clip(scene_clipped);
+            glass_.end_scene(target_);
+            overlay_clipped = custom_frame && cv.push_round_clip(bounds, outer_r);
+        }
 
         draw_preview_controls(cv, bounds, area, dest, it, is_video, is_gif_ready);
 
@@ -4496,14 +4572,16 @@ private:
             const D2D1_POINT_2F cur_p{.x = static_cast<float>(pt.x) / target_.scale(), .y = static_cast<float>(pt.y) / target_.scale()};
             const Hit* h = hit_test(hits_, cur_p);
             const int id = h ? h->id : IdNone;
-            if (GetKeyState(VK_CONTROL) < 0 && preview_zoomable()) {
+            if ((id == IdPvMute || id == IdPvVolume) && items_[preview_].pt.p.k == 1 && !video_.failed()) {
+                nudge_video_volume((static_cast<double>(delta) / static_cast<double>(WHEEL_DELTA)) * 0.05);
+                return;
+            }
+            const bool ctrl = GetKeyState(VK_CONTROL) < 0;
+            const bool want_zoom = sh_.settings.preview_wheel_zoom ? !ctrl : ctrl;
+            if (want_zoom && preview_zoomable()) {
                 const float factor = std::pow(1.25f, static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA));
                 const bool animate = std::abs(delta) >= WHEEL_DELTA;
                 set_preview_zoom(pv_target_zoom_ * factor, cur_p, animate);
-                return;
-            }
-            if ((id == IdPvMute || id == IdPvVolume) && items_[preview_].pt.p.k == 1 && !video_.failed()) {
-                nudge_video_volume((static_cast<double>(delta) / static_cast<double>(WHEEL_DELTA)) * 0.05);
                 return;
             }
             // One notch per image, whatever the device's resolution
@@ -5214,6 +5292,7 @@ private:
     double last_ms_ = 0;
     std::wstring error_;
     std::vector<Item> items_;
+    std::vector<int> vis_cards_;
     PaginationTracker pagination_;
 
     std::unordered_set<uint64_t> selected_;
