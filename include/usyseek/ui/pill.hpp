@@ -118,6 +118,7 @@ public:
         shown_tick_ = GetTickCount64();
         selecting_text_ = false;
         dragging_scroll_ = false;
+        dragging_menu_scroll_ = false;
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         if (glass_active()) ensure_window_capture_affinity(hwnd_, true);
         SetForegroundWindow(hwnd_);
@@ -209,6 +210,7 @@ public:
         window_active_ = false;
         selecting_text_ = false;
         dragging_scroll_ = false;
+        dragging_menu_scroll_ = false;
         dragging_seek_ = false;
         dragging_volume_ = false;
         gif_scrub_resume_ = false;
@@ -522,6 +524,7 @@ private:
         IdMenuItem,
         IdMenuTag,
         IdMenuField,
+        IdMenuScrollbar,
         IdDrop,
         IdDropItem,
         IdHelpBtn,
@@ -2648,8 +2651,9 @@ private:
 
     void close_popups() noexcept {
         tooltip_.clear(hwnd_, TIMER_TOOLTIP);
-        if (menu_open_ && selecting_text_) {
+        if (menu_open_ && (selecting_text_ || dragging_menu_scroll_)) {
             selecting_text_ = false;
+            dragging_menu_scroll_ = false;
             release_capture_if_owned();
         }
         menu_open_ = false;
@@ -2909,8 +2913,21 @@ private:
                 const float thumb_h = std::max(22.0f, list_h * (list_h / total_h));
                 const float max_s = menu_tag_max_scroll();
                 const float thumb_y = list_r.top + (max_s > 0.0f ? (menu_tag_scroll_ / max_s) * (list_h - thumb_h) : 0.0f);
-                cv.fill_round(rect(r.right - 7.0f, thumb_y + 2.0f, 3.0f, thumb_h - 4.0f), 1.5f, with_alpha(cv.theme().outline, 0.55f));
+                menu_scroll_track_ = rect(r.right - 12.0f, list_r.top, 10.0f, list_h);
+                menu_scroll_thumb_ = rect(r.right - 12.0f, thumb_y, 10.0f, thumb_h);
+                const float ha = dragging_menu_scroll_ ? 1.0f : hover_.alpha(IdMenuScrollbar);
+                const float bar_w = lerp(3.0f, 5.0f, ha);
+                const float bar_x = r.right - 4.0f - bar_w;
+                cv.fill_round(rect(bar_x, thumb_y + 2.0f, bar_w, thumb_h - 4.0f), bar_w * 0.5f,
+                              with_alpha(cv.theme().outline, lerp(0.50f, 0.85f, ha)));
+                cv.hit(menu_scroll_track_, IdMenuScrollbar);
+            } else {
+                menu_scroll_track_ = {};
+                menu_scroll_thumb_ = {};
             }
+        } else {
+            menu_scroll_track_ = {};
+            menu_scroll_thumb_ = {};
         }
     }
 
@@ -4455,6 +4472,24 @@ private:
                 return;
             }
         }
+        if (dragging_menu_scroll_) {
+            if ((static_cast<uint16_t>(GetAsyncKeyState(VK_LBUTTON)) & 0x8000u) == 0u) {
+                dragging_menu_scroll_ = false;
+                release_capture_if_owned();
+                invalidate();
+            } else {
+                const float track = height(menu_scroll_track_) - height(menu_scroll_thumb_);
+                if (track > 0.0f) {
+                    const float max_s = menu_tag_max_scroll();
+                    const float next = std::clamp(menu_drag_scroll_start_ + (((p.y - menu_drag_y_) / track) * max_s), 0.0f, max_s);
+                    if (next != menu_tag_scroll_) {
+                        menu_tag_scroll_ = next;
+                        invalidate_menu();
+                    }
+                }
+                return;
+            }
+        }
         if (dragging_scroll_) {
             if ((static_cast<uint16_t>(GetAsyncKeyState(VK_LBUTTON)) & 0x8000u) == 0u) {
                 dragging_scroll_ = false;
@@ -4543,6 +4578,7 @@ private:
         clear_tooltip_now();
         selecting_text_ = false;
         dragging_scroll_ = false;
+        dragging_menu_scroll_ = false;
         drag_pending_ = false;
         deferred_select_.reset();
         SetFocus(hwnd_);
@@ -4557,7 +4593,7 @@ private:
         }
         swallow_dbl_ = false;
 
-        if (menu_open_ && id != IdMenu && id != IdMenuItem && id != IdMenuTag && id != IdMenuField) {
+        if (menu_open_ && id != IdMenu && id != IdMenuItem && id != IdMenuTag && id != IdMenuField && id != IdMenuScrollbar) {
             close_popups();
             invalidate();
             return;
@@ -4707,6 +4743,27 @@ private:
                 SetCapture(hwnd_);
                 caret_reset();
                 invalidate_menu();
+                return;
+            }
+            case IdMenuScrollbar: {
+                const float max_s = menu_tag_max_scroll();
+                if (max_s > 0.0f) {
+                    if (contains(menu_scroll_thumb_, p)) {
+                        menu_drag_y_ = p.y;
+                        menu_drag_scroll_start_ = menu_tag_scroll_;
+                    } else {
+                        const float track = height(menu_scroll_track_) - height(menu_scroll_thumb_);
+                        if (track > 0.0f) {
+                            const float rel = std::clamp((p.y - menu_scroll_track_.top - (height(menu_scroll_thumb_) * 0.5f)) / track, 0.0f, 1.0f);
+                            menu_tag_scroll_ = rel * max_s;
+                        }
+                        menu_drag_y_ = p.y;
+                        menu_drag_scroll_start_ = menu_tag_scroll_;
+                    }
+                    dragging_menu_scroll_ = true;
+                    SetCapture(hwnd_);
+                    invalidate_menu();
+                }
                 return;
             }
             case IdDropItem: accept_dropdown(idx); return;
@@ -5325,6 +5382,7 @@ private:
             case WM_LBUTTONUP:
                 selecting_text_ = false;
                 if (dragging_scroll_) dragging_scroll_ = false;
+                if (std::exchange(dragging_menu_scroll_, false)) invalidate();
                 if (std::exchange(dragging_pv_pan_, false)) invalidate();
                 if (dragging_seek_) end_seek_drag();
                 if (dragging_volume_) end_volume_drag();
@@ -5563,6 +5621,11 @@ private:
     std::vector<MenuTagRow> menu_visible_tags_;
     int menu_tag_sel_ = -1;
     float menu_tag_scroll_ = 0.0f;
+    bool dragging_menu_scroll_ = false;
+    float menu_drag_y_ = 0.0f;
+    float menu_drag_scroll_start_ = 0.0f;
+    D2D1_RECT_F menu_scroll_track_{};
+    D2D1_RECT_F menu_scroll_thumb_{};
 
     bool drop_open_ = false;
     bool drop_from_button_ = false;
