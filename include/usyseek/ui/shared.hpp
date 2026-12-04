@@ -47,6 +47,16 @@ inline FixedWString<96> format_hotkey(uint32_t mods, uint32_t vk) noexcept {
     return t;
 }
 
+[[nodiscard]] inline D2D1_COLOR_F index_age_color(const Theme& t, int64_t last_index_unix, int64_t now_unix) noexcept {
+    switch (classify_index_freshness(last_index_unix, now_unix)) {
+        case IndexFreshness::Stale: return t.error;
+        case IndexFreshness::Aging: return t.amber;
+        case IndexFreshness::Fresh:
+        case IndexFreshness::Unknown: return t.on_surface_variant;
+    }
+    return t.on_surface_variant;
+}
+
 /// State and services shared by the pill and the settings window (UI thread only unless noted).
 struct Shared {
     Gfx gfx;

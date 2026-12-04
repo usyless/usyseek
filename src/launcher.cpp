@@ -23,6 +23,9 @@ constexpr UINT TRAY_ID = 1;
 constexpr int HOTKEY_ID = 1;
 constexpr UINT_PTR TIMER_STOP_INDEX = 1;
 constexpr UINT_PTR TIMER_TRAY_PROGRESS = 2;
+constexpr UINT_PTR TIMER_STALE_INDEX = 3;
+constexpr UINT STALE_INDEX_INITIAL_DELAY_MS = 15000;
+constexpr UINT STALE_INDEX_POLL_MS = 3600000;
 
 enum MenuId : uint8_t {
     IdSearch = 100,
@@ -62,6 +65,7 @@ public:
 
         add_tray();
         register_hotkey();
+        SetTimer(hwnd_, TIMER_STALE_INDEX, STALE_INDEX_INITIAL_DELAY_MS, nullptr);
         return true;
     }
 
@@ -176,6 +180,9 @@ private:
                     } else {
                         KillTimer(hwnd, TIMER_TRAY_PROGRESS);
                     }
+                } else if (wp == TIMER_STALE_INDEX) {
+                    SetTimer(hwnd, TIMER_STALE_INDEX, STALE_INDEX_POLL_MS, nullptr);
+                    check_stale_index();
                 }
                 return 0;
             case WM_DPICHANGED:
@@ -213,6 +220,7 @@ private:
             case Cmd::ReloadSettings:
                 settings_ = load_settings();
                 register_hotkey();
+                check_stale_index();
                 return TRUE;
             case Cmd::SuspendHotkey:
                 // The UI is recording a new shortcut: release the key but keep reporting the real state
@@ -401,6 +409,7 @@ private:
         indexer_status_.reset();
         if (indexer_.hProcess) {
             SetTimer(hwnd_, TIMER_TRAY_PROGRESS, 1000, nullptr);
+            clear_notification_key_on_disk("Indexer", "stale-index", true);
         } else {
             db_want_lock_.release();
             if (db_want_event_ && !is_indexer_db_wanted()) ResetEvent(db_want_event_.get());
@@ -498,6 +507,24 @@ private:
     // ------------------------------------------------------------------------------------------
 
     enum class BalloonTarget : uint8_t { Settings, Notifications, About };
+
+    void check_stale_index() {
+        if (settings_.stale_index_notify_days == 0) {
+            clear_notification_key_on_disk("Indexer", "stale-index", true);
+            return;
+        }
+        if (indexer_.hProcess || is_named_mutex_held(INDEXER_MUTEX)) return;
+        const auto st = load_json_file<IndexState>(state_path());
+        const int64_t now = unix_now();
+        if (maybe_push_stale_index_notification_on_disk(st.last_index_unix, settings_.stale_index_notify_days,
+                                                        settings_.stale_index_repeat_days, now, true)) {
+            const int64_t days = days_since_last_index(st.last_index_unix, now);
+            const std::wstring body = ulp::str::concat_strings(
+                L"Last indexed ", to_fixed_wstr(days),
+                days == 1 ? L" day ago. Click to open Notifications." : L" days ago. Click to open Notifications.");
+            show_balloon(APP_NAME, body, NIIF_WARNING, BalloonTarget::Notifications);
+        }
+    }
 
     void show_balloon(const wchar_t* title, const std::wstring& body, DWORD flags, BalloonTarget target) {
         balloon_target_ = target;

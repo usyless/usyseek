@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "index_reminder.hpp"
 #include "startup_logic.hpp"
 
 #include <charconv>
@@ -43,6 +44,8 @@ struct Settings {
     bool index_videos = true;
     uint32_t min_file_kb = 16;
     uint32_t video_frames = 8;
+    uint32_t stale_index_notify_days = DEFAULT_STALE_INDEX_NOTIFY_DAYS; // 0 = disabled
+    uint32_t stale_index_repeat_days = DEFAULT_STALE_INDEX_REPEAT_DAYS; // 0 = notify once per stale cycle
 
     // Model / compute
     std::string model_dir;

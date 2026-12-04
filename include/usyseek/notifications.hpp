@@ -137,4 +137,34 @@ inline std::vector<Notification> clear_notifications_on_disk(bool notify_ui = fa
     return std::move(store.items);
 }
 
+/// Checks whether a stale-index reminder is due, and if so atomically records the reminder
+/// timestamp and writes the deduplicated `("Indexer", "stale-index")` notification to disk.
+/// Returns true when a new/repeated notification was emitted.
+inline bool maybe_push_stale_index_notification_on_disk(int64_t last_index_unix, uint32_t notify_after_days,
+                                                        uint32_t repeat_every_days, int64_t now_unix,
+                                                        bool notify_ui = true) {
+    bool fired = false;
+    (void)detail::with_notifications_lock([&](bool locked) {
+        auto d = load_json_file<NotificationStoreData>(notifications_path());
+        if (!locked) return d;
+        if (!should_send_stale_index_notification(last_index_unix, now_unix, notify_after_days, repeat_every_days,
+                                                  d.last_stale_notify_unix, d.last_stale_notify_index_unix)) {
+            return d;
+        }
+        const int64_t days = days_since_last_index(last_index_unix, now_unix);
+        const std::string title = ulp::str::concat_strings(
+            "Index is ", to_fixed_str(days), days == 1 ? " day old" : " days old");
+        const std::string detail_text = ulp::str::concat_strings(
+            "It has been ", to_fixed_str(days), days == 1 ? " day" : " days",
+            " since your last index. Click this notification to start indexing now.");
+        apply_notification(d, "warning", "Indexer", title, detail_text, "stale-index", now_unix);
+        d.last_stale_notify_unix = now_unix;
+        d.last_stale_notify_index_unix = last_index_unix;
+        fired = save_json_file(notifications_path(), d);
+        return d;
+    });
+    if (fired && notify_ui) post_notifications_changed();
+    return fired;
+}
+
 } // namespace usyseek

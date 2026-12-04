@@ -58,6 +58,8 @@ public:
         exclude_field_.placeholder = L"Pattern or path (e.g. *\\cache or D:\\Temp)";
         model_field_.placeholder = L"PE-Core-L-14-336";
         batch_field_.placeholder = L"Custom";
+        stale_notify_field_.placeholder = L"0 = off";
+        stale_repeat_field_.placeholder = L"0 = once";
         py_ver_field_.placeholder = L"3.14";
         arch_field_.placeholder = L"gfx1030";
         cuda_field_.placeholder = L"cu126";
@@ -344,6 +346,7 @@ private:
         IdClearAllNotifs,
         IdDismissNotif,
         IdOpenUpdateAbout,
+        IdStartStaleIndex,
         IdScopeAll,
         IdScopeCustom,
         IdAddInclude,
@@ -352,6 +355,8 @@ private:
         IdToggleVideos,
         IdMinKbStep,
         IdVideoFramesStep,
+        IdStaleNotifyField,
+        IdStaleRepeatField,
         IdAddExcludeFolder,
         IdAddExcludePattern,
         IdExcludeField,
@@ -422,6 +427,8 @@ private:
         startup_enabled_ = is_startup_enabled();
         model_field_.set(to_wide(sh_.settings.model_name));
         batch_field_.set(sh_.settings.batch_size > 0 ? to_fixed_wstr(sh_.settings.batch_size).str() : std::wstring{});
+        stale_notify_field_.set(to_fixed_wstr(sh_.settings.stale_index_notify_days).str());
+        stale_repeat_field_.set(to_fixed_wstr(sh_.settings.stale_index_repeat_days).str());
         py_ver_field_.set(to_wide(sh_.settings.python_version.empty() ? "3.14" : sh_.settings.python_version));
         arch_field_.set(to_wide(sh_.settings.rocm_arch));
         cuda_field_.set(to_wide(sh_.settings.cuda_version));
@@ -785,6 +792,7 @@ private:
             case IdInstallUpdateDisabled: return L"Stop indexing before installing an update";
             case IdDismissNotif: return L"Dismiss notification";
             case IdOpenUpdateAbout: return L"Open About to download and install this update";
+            case IdStartStaleIndex: return L"Click to start indexing and dismiss";
             default: return nullptr;
         }
     }
@@ -920,7 +928,9 @@ private:
             const D2D1_RECT_F r = rect(x, y, w, card_h);
             const float nrad = cv.theme().card_radius;
             const bool is_update_notif = n.source == "Updates" && n.key == "app-update";
-            const float card_ha = is_update_notif ? hover_alpha(IdOpenUpdateAbout, static_cast<int>(i)) : 0.0f;
+            const bool is_stale_notif = n.source == "Indexer" && n.key == "stale-index";
+            const int card_hit_id = is_update_notif ? IdOpenUpdateAbout : (is_stale_notif ? IdStartStaleIndex : 0);
+            const float card_ha = card_hit_id != 0 ? hover_alpha(card_hit_id, static_cast<int>(i)) : 0.0f;
             if (is_liquid_glass(cv.theme())) {
                 const bool dark = cv.theme().dark_mode;
                 const D2D1_COLOR_F glass_fill = is_err
@@ -936,7 +946,7 @@ private:
                 cv.fill_round(r, nrad, bg);
                 cv.stroke_round(r, nrad, with_alpha(col, is_err ? 0.45f : lerp(0.35f, 0.75f, card_ha)));
             }
-            if (is_update_notif) cv.hit(r, IdOpenUpdateAbout, static_cast<int>(i));
+            if (card_hit_id != 0) cv.hit(r, card_hit_id, static_cast<int>(i));
 
             cv.icon(is_err ? glyph::warning : (is_info ? glyph::tag : glyph::warning),
                     rect(lx, y + 14.0f, 20.0f, 16.0f), col, Font::IconSmall);
@@ -1311,6 +1321,7 @@ private:
             const float fw = cv.measure(ftxt, Font::Caption) + 18.0f;
 
             std::wstring sub;
+            D2D1_COLOR_F sub_col = cv.theme().on_surface_variant;
             if (running) {
                 if (d.rate > 0.05f) {
                     append_to(sub, to_fixed_wstr(d.rate, 1), L" files/s");
@@ -1328,6 +1339,7 @@ private:
                 sub = to_wide(sh_.index_state.last_error);
             } else {
                 sub = ulp::str::concat_strings(L"Last indexed ", format_ago(sh_.index_state.last_index_unix));
+                sub_col = index_age_color(cv.theme(), sh_.index_state.last_index_unix, unix_now());
             }
 
             float pct = total > 0 ? static_cast<float>(embedded) / static_cast<float>(total) : (running ? 0.05f : 0.0f);
@@ -1379,7 +1391,7 @@ private:
                     cv.text(ftxt, fr, Font::Caption, cv.theme().error, Align::Center);
                 });
             }
-            flow_text(cv, status, sub, Font::Caption, cv.theme().on_surface_variant, rw, 22.0f);
+            flow_text(cv, status, sub, Font::Caption, sub_col, rw, 22.0f);
 
             Flow progress_text{8.0f, 4.0f};
             flow_text(cv, progress_text, pbuf, Font::Caption, cv.theme().outline, rw, 20.0f);
@@ -1660,7 +1672,32 @@ private:
             const wchar_t* limits_note = L"Click Min size to cycle minimum file size threshold. Videos are embedded by averaging keyframes.";
             const float limits_note_h = text_height(cv, limits_note, Font::Caption, rw, 18.0f);
             const float limits_note_y = cy;
-            const float h = cy + limits_note_h + 16.0f - y;
+            cy += limits_note_h + 10.0f;
+
+            const float reminder_line_y = cy;
+            cy += 12.0f;
+
+            Flow reminder{8.0f, 8.0f};
+            flow_text(cv, reminder, L"Remind to re-index after", Font::SmallSemi, cv.theme().on_surface_variant, rw, 32.0f);
+            reminder.add(68.0f, 32.0f, [&](D2D1_RECT_F fr) {
+                draw_well(cv, fr, 8.0f, true, active_field_ == &stale_notify_field_);
+                stale_notify_field_.draw(cv, inset(fr, 8.0f, 2.0f), Font::Mono, cv.theme().on_surface, cv.theme().outline);
+                cv.hit(fr, IdStaleNotifyField);
+            });
+            flow_text(cv, reminder, L"days   •   Repeat every", Font::SmallSemi, cv.theme().on_surface_variant, rw, 32.0f);
+            reminder.add(68.0f, 32.0f, [&](D2D1_RECT_F fr) {
+                draw_well(cv, fr, 8.0f, true, active_field_ == &stale_repeat_field_);
+                stale_repeat_field_.draw(cv, inset(fr, 8.0f, 2.0f), Font::Mono, cv.theme().on_surface, cv.theme().outline);
+                cv.hit(fr, IdStaleRepeatField);
+            });
+            flow_text(cv, reminder, L"days", Font::SmallSemi, cv.theme().on_surface_variant, rw, 32.0f);
+            const float reminder_y = cy;
+            cy += reminder.height(rw) + 8.0f;
+
+            const wchar_t* reminder_note = L"Set remind days to 0 to disable stale-index notifications, or repeat days to 0 to notify once per cycle.";
+            const float reminder_note_h = text_height(cv, reminder_note, Font::Caption, rw, 18.0f);
+            const float reminder_note_y = cy;
+            const float h = cy + reminder_note_h + 16.0f - y;
             const float next_y = card_begin(cv, x, y, w, h);
 
             draw_header(cv, lx, y, rw, hd);
@@ -1688,6 +1725,9 @@ private:
             cv.hline(lx, lx + rw, line_y, with_alpha(cv.theme().outline_variant, 0.5f));
             media.draw(lx, media_y, rw);
             cv.text_wrap(limits_note, rect(lx, limits_note_y, rw, limits_note_h), Font::Caption, cv.theme().outline);
+            cv.hline(lx, lx + rw, reminder_line_y, with_alpha(cv.theme().outline_variant, 0.5f));
+            reminder.draw(lx, reminder_y, rw);
+            cv.text_wrap(reminder_note, rect(lx, reminder_note_y, rw, reminder_note_h), Font::Caption, cv.theme().outline);
             y = next_y;
         }
 
@@ -3031,6 +3071,8 @@ private:
             case IdModelField:
             case IdRepoField:
             case IdBatchField:
+            case IdStaleNotifyField:
+            case IdStaleRepeatField:
             case IdArchField:
             case IdCudaField:
             case IdTorchField:
@@ -3246,8 +3288,45 @@ private:
             changed = true;
         }
         batch_field_.set(sh_.settings.batch_size > 0 ? to_fixed_wstr(sh_.settings.batch_size).str() : std::wstring{});
+
+        const auto parse_days_field = [&](TextField& tf, uint32_t& dst, const char* label, const char* key) {
+            const std::wstring txt = trim(tf.text);
+            uint32_t next = 0;
+            if (!txt.empty()) {
+                try {
+                    const long v = std::stol(txt);
+                    if (v < 0) {
+                        next = dst;
+                        sh_.notify("warning", "Settings", concat_utf8("Invalid ", label, " '", txt, "'"),
+                            "Value must be 0 or a positive number of days.", key);
+                    } else {
+                        next = static_cast<uint32_t>(std::clamp(v, 0L, static_cast<long>(MAX_STALE_INDEX_DAYS)));
+                    }
+                } catch (...) {
+                    next = dst;
+                    sh_.notify("warning", "Settings", concat_utf8("Invalid ", label, " '", txt, "'"),
+                        "Could not parse day count; reverted to previous value.", key);
+                }
+            }
+            if (next != dst) {
+                dst = next;
+                changed = true;
+            }
+            tf.set(to_fixed_wstr(dst).str());
+        };
+        const uint32_t old_stale_notify = sh_.settings.stale_index_notify_days;
+        const uint32_t old_stale_repeat = sh_.settings.stale_index_repeat_days;
+        parse_days_field(stale_notify_field_, sh_.settings.stale_index_notify_days, "stale index reminder days", "settings-stale-notify");
+        parse_days_field(stale_repeat_field_, sh_.settings.stale_index_repeat_days, "stale index repeat days", "settings-stale-repeat");
+        if (sh_.settings.stale_index_notify_days == 0) {
+            sh_.clear_notification_key("Indexer", "stale-index");
+        }
         if (changed) {
             sh_.save();
+            if (sh_.settings.stale_index_notify_days != old_stale_notify ||
+                sh_.settings.stale_index_repeat_days != old_stale_repeat) {
+                (void)send_to_launcher(Cmd::ReloadSettings);
+            }
             if (sh_.settings_changed) sh_.settings_changed();
         }
     }
@@ -3309,7 +3388,7 @@ private:
         const int idx = h ? h->index : 0;
         const bool shift = GetKeyState(VK_SHIFT) < 0;
 
-        if (active_field_ && id != IdExcludeField && id != IdModelField && id != IdRepoField && id != IdBatchField && id != IdArchField && id != IdCudaField && id != IdTorchField && id != IdPyVerField) {
+        if (active_field_ && id != IdExcludeField && id != IdModelField && id != IdRepoField && id != IdBatchField && id != IdStaleNotifyField && id != IdStaleRepeatField && id != IdArchField && id != IdCudaField && id != IdTorchField && id != IdPyVerField) {
             commit_fields();
             active_field_->focused = false;
             active_field_ = nullptr;
@@ -3354,6 +3433,16 @@ private:
             case IdOpenUpdateAbout:
                 set_tab(3);
                 return;
+            case IdStartStaleIndex:
+                if (idx >= 0 && std::cmp_less(idx, sh_.notifications.size())) {
+                    sh_.dismiss_notification(sh_.notifications[static_cast<size_t>(idx)].id);
+                }
+                if (!sh_.indexer_running) {
+                    sh_.indexer_stopping = false;
+                    send_launcher_or_notify(Cmd::StartIndex, "start indexing");
+                    sh_.poll_indexer();
+                }
+                break;
             case IdToggleIndex:
                 if (sh_.indexer_running) {
                     if (!sh_.indexer_stopping) {
@@ -3839,6 +3928,8 @@ private:
                 sh_.save();
                 break;
             case IdBatchField: focus_field(batch_field_); break;
+            case IdStaleNotifyField: focus_field(stale_notify_field_); break;
+            case IdStaleRepeatField: focus_field(stale_repeat_field_); break;
             case IdResetAutoBatch: {
                 // Re-read first: the indexer owns the rest of this file and may have written to it since
                 auto st = load_json_file<IndexState>(state_path());
@@ -4042,7 +4133,7 @@ private:
 
     void on_char(wchar_t c) {
         if (!active_field_ || recording_hotkey_) return;
-        if (active_field_ == &batch_field_ && (c < L'0' || c > L'9')) return;
+        if ((active_field_ == &batch_field_ || active_field_ == &stale_notify_field_ || active_field_ == &stale_repeat_field_) && (c < L'0' || c > L'9')) return;
         if (active_field_->on_char(c)) {
             sync_caret_timer();
             invalidate();
@@ -4336,7 +4427,7 @@ private:
                     ScreenToClient(hwnd_, &pt);
                     const Hit* h = hit_test(hits_, {.x = static_cast<float>(pt.x) / target_.scale(), .y = static_cast<float>(pt.y) / target_.scale()});
                     const int id = h ? h->id : 0;
-                    const bool ibeam = id == IdExcludeField || id == IdModelField || id == IdRepoField || id == IdBatchField || id == IdArchField || id == IdCudaField || id == IdTorchField || id == IdPyVerField;
+                    const bool ibeam = id == IdExcludeField || id == IdModelField || id == IdRepoField || id == IdBatchField || id == IdStaleNotifyField || id == IdStaleRepeatField || id == IdArchField || id == IdCudaField || id == IdTorchField || id == IdPyVerField;
                     SetCursor(ibeam ? cursor_ibeam_ : (id && id != IdLockedExclude ? cursor_hand_ : cursor_arrow_));
                     return TRUE;
                 }
@@ -4620,6 +4711,8 @@ private:
     TextField model_field_;
     TextField repo_field_;
     TextField batch_field_;
+    TextField stale_notify_field_;
+    TextField stale_repeat_field_;
     TextField arch_field_;
     TextField cuda_field_;
     TextField torch_field_;

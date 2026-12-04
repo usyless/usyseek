@@ -24,6 +24,8 @@ struct Notification {
 
 struct NotificationStoreData {
     uint64_t next_id = 1;
+    int64_t last_stale_notify_unix = 0;
+    int64_t last_stale_notify_index_unix = 0;
     std::vector<Notification> items;
 };
 

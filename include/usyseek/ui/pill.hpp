@@ -1977,7 +1977,7 @@ private:
             }
         } else {
             piece(L"Last indexed ", cv.theme().outline);
-            piece(format_ago(sh_.index_state.last_index_unix), cv.theme().on_surface_variant, Font::SmallSemi);
+            piece(format_ago(sh_.index_state.last_index_unix), index_age_color(cv.theme(), sh_.index_state.last_index_unix, unix_now()), Font::SmallSemi);
         }
         if (sh_.db_count) {
             sep();
@@ -2515,30 +2515,96 @@ private:
     // Context menu (actions + tag editor)
     // ------------------------------------------------------------------------------------------
 
+    static constexpr size_t MENU_TAG_MAX_ROWS = 5;
+    static constexpr float MENU_TAG_ROW_H = 32.0f;
+
+    struct MenuTagRow {
+        std::string tag;
+        bool is_create = false;
+    };
+
+    [[nodiscard]] float menu_tag_max_scroll() const noexcept {
+        if (menu_visible_tags_.size() <= MENU_TAG_MAX_ROWS) return 0.0f;
+        return static_cast<float>(menu_visible_tags_.size() - MENU_TAG_MAX_ROWS) * MENU_TAG_ROW_H;
+    }
+
+    void ensure_menu_tag_visible(int idx) noexcept {
+        if (idx < 0 || !std::cmp_less(idx, menu_visible_tags_.size())) return;
+        const float vis_h = static_cast<float>(std::min(menu_visible_tags_.size(), MENU_TAG_MAX_ROWS)) * MENU_TAG_ROW_H;
+        const float row_top = static_cast<float>(idx) * MENU_TAG_ROW_H;
+        const float row_bot = row_top + MENU_TAG_ROW_H;
+        if (row_top < menu_tag_scroll_) {
+            menu_tag_scroll_ = row_top;
+        } else if (row_bot > menu_tag_scroll_ + vis_h) {
+            menu_tag_scroll_ = row_bot - vis_h;
+        }
+        menu_tag_scroll_ = std::clamp(menu_tag_scroll_, 0.0f, menu_tag_max_scroll());
+    }
+
+    void rebuild_menu_tags(bool reset_sel = true) {
+        const std::string q = tag_key(menu_field_.text);
+        menu_visible_tags_.clear();
+        if (q.empty()) {
+            menu_visible_tags_.reserve(menu_all_tags_.size());
+            for (const auto& t : menu_all_tags_) {
+                menu_visible_tags_.push_back(MenuTagRow{.tag = t, .is_create = false});
+            }
+            if (reset_sel) {
+                menu_tag_sel_ = -1;
+            } else if (std::cmp_greater_equal(menu_tag_sel_, menu_visible_tags_.size())) {
+                menu_tag_sel_ = static_cast<int>(menu_visible_tags_.size()) - 1;
+            }
+        } else {
+            bool exact = false;
+            for (const auto& t : menu_all_tags_) {
+                if (t.starts_with(q)) {
+                    if (t == q) exact = true;
+                    menu_visible_tags_.push_back(MenuTagRow{.tag = t, .is_create = false});
+                }
+            }
+            for (const auto& t : menu_all_tags_) {
+                if (!t.starts_with(q) && t.contains(q)) {
+                    menu_visible_tags_.push_back(MenuTagRow{.tag = t, .is_create = false});
+                }
+            }
+            if (!exact) {
+                menu_visible_tags_.push_back(MenuTagRow{.tag = q, .is_create = true});
+            }
+            if (reset_sel) {
+                menu_tag_sel_ = menu_visible_tags_.empty() ? -1 : 0;
+            } else if (std::cmp_greater_equal(menu_tag_sel_, menu_visible_tags_.size())) {
+                menu_tag_sel_ = menu_visible_tags_.empty() ? -1 : static_cast<int>(menu_visible_tags_.size()) - 1;
+            }
+        }
+        menu_tag_scroll_ = std::clamp(menu_tag_scroll_, 0.0f, menu_tag_max_scroll());
+        if (menu_tag_sel_ >= 0) ensure_menu_tag_visible(menu_tag_sel_);
+    }
+
     void open_menu(int index, D2D1_POINT_2F at) {
         menu_open_ = true;
         menu_index_ = index;
         menu_at_ = at;
         menu_field_ = TextField{};
-        menu_field_.placeholder = L"Add tag";
+        menu_field_.placeholder = L"Filter or add tag…";
         menu_field_.focused = true;
         field_.focused = false;
         drop_open_ = false;
         drop_from_button_ = false;
         apply_height();
-        // Tags to offer: everything on the selection first, then the most used ones
-        menu_tags_.clear();
+        // Tags to offer: everything on the selection first, then all remaining tags by usage count
+        menu_all_tags_.clear();
         std::set<std::string> seen;
         for (const auto& it : items_) {
             if (!selected_.contains(it.pt.id)) continue;
             for (const auto& t : it.pt.p.t) {
-                if (seen.insert(t).second) menu_tags_.push_back(t);
+                if (seen.insert(t).second) menu_all_tags_.push_back(t);
             }
         }
         for (const auto& t : sh_.tags) {
-            if (menu_tags_.size() >= 10) break;
-            if (seen.insert(t.v).second) menu_tags_.push_back(t.v);
+            if (seen.insert(t.v).second) menu_all_tags_.push_back(t.v);
         }
+        menu_tag_scroll_ = 0.0f;
+        rebuild_menu_tags(true);
         caret_reset();
         invalidate();
     }
@@ -2599,7 +2665,10 @@ private:
             changes.emplace_back(it.pt.id, it.pt.p.p, t);
         }
         if (changes.empty()) return;
-        if (on && std::ranges::find(menu_tags_, tag) == menu_tags_.end()) menu_tags_.insert(menu_tags_.begin(), tag);
+        if (on && std::ranges::find(menu_all_tags_, tag) == menu_all_tags_.end()) {
+            menu_all_tags_.insert(menu_all_tags_.begin(), tag);
+            if (menu_open_) rebuild_menu_tags(false);
+        }
         sh_.engine.post([this, changes = std::move(changes)](Db& db) {
             const std::string coll = sh_.engine.collection();
             std::string first_err;
@@ -2669,7 +2738,9 @@ private:
 
     [[nodiscard]] D2D1_RECT_F menu_rect() const noexcept {
         const D2D1_RECT_F pr = pill_bounds(target_.size());
-        const float h = (static_cast<float>(ActCount) * 36.0f) + 16.0f + 30.0f + (static_cast<float>(std::min<size_t>(menu_tags_.size(), 10)) * 32.0f) + 48.0f;
+        const size_t vis_rows = std::min(menu_visible_tags_.size(), MENU_TAG_MAX_ROWS);
+        const float list_h = vis_rows > 0 ? (static_cast<float>(vis_rows) * MENU_TAG_ROW_H) + 6.0f : 0.0f;
+        const float h = (static_cast<float>(ActCount) * 36.0f) + 6.0f + 4.0f + 6.0f + 24.0f + 4.0f + 34.0f + 8.0f + list_h;
         const float x = std::min(menu_at_.x, pr.right - MENU_W - 8);
         float y = menu_at_.y;
         if (y + h > pr.bottom - 8) y = std::max(pr.top + 8.0f, pr.bottom - 8 - h);
@@ -2721,33 +2792,85 @@ private:
             label.append(to_fixed_wstr(selected_.size()));
             label.append(L" ITEMS");
         }
-        cv.text(label, rect(r.left + 16, y, MENU_W - 32, 24), Font::Label, cv.theme().primary);
-        y += 26;
-        for (size_t i = 0; i < menu_tags_.size() && i < 10; ++i) {
-            const auto& t = menu_tags_[i];
-            const D2D1_RECT_F rr = rect(r.left + 6, y, MENU_W - 12, 32);
-            if (const float ha = hover_.alpha(IdMenuTag, static_cast<int>(i)); ha > 0.002f) cv.fill_round(rr, row_rad, with_alpha(cv.theme().on_surface, 0.08f * ha));
-            const int st = tag_state(t);
-            const D2D1_RECT_F box = rect(rr.left + 10, rr.top + 8, 16, 16);
-            if (st == 2) {
-                cv.fill_round(box, box_rad, cv.theme().primary);
-                cv.icon(glyph::check, box, cv.theme().on_primary, Font::IconSmall);
+        cv.text(label, rect(r.left + 16, y, MENU_W - 88, 24), Font::Label, cv.theme().primary);
+        if (!menu_all_tags_.empty()) {
+            FixedWString<24> cnt;
+            if (!menu_field_.text.empty()) {
+                size_t match_n = 0;
+                for (const auto& row : menu_visible_tags_) {
+                    if (!row.is_create) ++match_n;
+                }
+                cnt.append(to_fixed_wstr(match_n));
+                cnt.append(L" / ");
+                cnt.append(to_fixed_wstr(menu_all_tags_.size()));
             } else {
-                cv.stroke_round(box, box_rad, st == 1 ? cv.theme().primary : cv.theme().outline, 1.5f);
-                if (st == 1) cv.fill(rect(box.left + 4, box.top + 7, 8, 2), cv.theme().primary);
+                cnt.append(to_fixed_wstr(menu_all_tags_.size()));
             }
-            const D2D1_COLOR_F c = cv.tag_color(t);
-            cv.fill_circle({.x = rr.left + 40, .y = (rr.top + rr.bottom) / 2}, 3.5f, c);
-            cv.text(to_wide(t), D2D1::RectF(rr.left + 50, rr.top, rr.right - 10, rr.bottom), Font::Body, cv.theme().on_surface);
-            cv.hit(rr, IdMenuTag, static_cast<int>(i));
-            y += 32;
+            cv.text(cnt, rect(r.right - 74, y, 58, 24), Font::Caption, cv.theme().outline, Align::Right);
         }
-        const D2D1_RECT_F fr = rect(r.left + 10, y + 6, MENU_W - 20, 34);
+        y += 24;
+        const D2D1_RECT_F fr = rect(r.left + 10, y + 4, MENU_W - 20, 34);
         cv.fill_round(fr, row_rad, cv.theme().surface_highest);
         if (menu_field_.focused) cv.stroke_round(fr, row_rad, cv.theme().primary, 1.5f);
         cv.icon(glyph::add, rect(fr.left + 4, fr.top, 24, 34), cv.theme().outline, Font::IconSmall);
         menu_field_.draw(cv, D2D1::RectF(fr.left + 30, fr.top, fr.right - 10, fr.bottom), Font::Body, cv.theme().on_surface, cv.theme().outline);
         cv.hit(fr, IdMenuField);
+        y = fr.bottom + 6.0f;
+
+        const size_t vis_rows = std::min(menu_visible_tags_.size(), MENU_TAG_MAX_ROWS);
+        if (vis_rows > 0) {
+            const bool has_scroll = menu_visible_tags_.size() > MENU_TAG_MAX_ROWS;
+            const float list_h = static_cast<float>(vis_rows) * MENU_TAG_ROW_H;
+            const D2D1_RECT_F list_r = rect(r.left, y, MENU_W, list_h);
+            const float row_w = MENU_W - (has_scroll ? 18.0f : 12.0f);
+            cv.push_clip(list_r);
+            for (size_t i = 0; i < menu_visible_tags_.size(); ++i) {
+                const float ry = y + (static_cast<float>(i) * MENU_TAG_ROW_H) - menu_tag_scroll_;
+                if (ry + MENU_TAG_ROW_H <= list_r.top || ry >= list_r.bottom) continue;
+                const auto& row = menu_visible_tags_[i];
+                const D2D1_RECT_F rr = rect(r.left + 6, ry, row_w, MENU_TAG_ROW_H);
+                const bool is_sel = std::cmp_equal(i, menu_tag_sel_);
+                const float ha = hover_.alpha(IdMenuTag, static_cast<int>(i));
+                if (is_sel) {
+                    cv.fill_round(rr, row_rad, with_alpha(cv.theme().primary, 0.14f + (0.04f * ha)));
+                } else if (ha > 0.002f) {
+                    cv.fill_round(rr, row_rad, with_alpha(cv.theme().on_surface, 0.08f * ha));
+                }
+                if (row.is_create) {
+                    cv.icon(glyph::add, rect(rr.left + 8, rr.top, 20, MENU_TAG_ROW_H), cv.theme().primary, Font::IconSmall);
+                    const std::wstring lbl = concat_wide(L"Create \"", row.tag, L"\"");
+                    cv.text(lbl, D2D1::RectF(rr.left + 34, rr.top, rr.right - 10, rr.bottom), Font::BodySemi, cv.theme().primary);
+                } else {
+                    const int st = tag_state(row.tag);
+                    const D2D1_RECT_F box = rect(rr.left + 10, rr.top + 8, 16, 16);
+                    if (st == 2) {
+                        cv.fill_round(box, box_rad, cv.theme().primary);
+                        cv.icon(glyph::check, box, cv.theme().on_primary, Font::IconSmall);
+                    } else {
+                        cv.stroke_round(box, box_rad, st == 1 ? cv.theme().primary : cv.theme().outline, 1.5f);
+                        if (st == 1) cv.fill(rect(box.left + 4, box.top + 7, 8, 2), cv.theme().primary);
+                    }
+                    const D2D1_COLOR_F c = cv.tag_color(row.tag);
+                    cv.fill_circle({.x = rr.left + 40, .y = (rr.top + rr.bottom) / 2}, 3.5f, c);
+                    const bool show_hint = is_sel && !menu_field_.text.empty();
+                    const float text_r = show_hint ? rr.right - 44.0f : rr.right - 10.0f;
+                    cv.text(to_wide(row.tag), D2D1::RectF(rr.left + 50, rr.top, text_r, rr.bottom), Font::Body, cv.theme().on_surface);
+                    if (show_hint) {
+                        cv.text(L"Tab", D2D1::RectF(rr.right - 42.0f, rr.top, rr.right - 8.0f, rr.bottom), Font::Caption, cv.theme().outline, Align::Right);
+                    }
+                }
+                const D2D1_RECT_F vis_rr = D2D1::RectF(rr.left, std::max(rr.top, list_r.top), rr.right, std::min(rr.bottom, list_r.bottom));
+                if (vis_rr.bottom > vis_rr.top) cv.hit(vis_rr, IdMenuTag, static_cast<int>(i));
+            }
+            cv.pop_clip();
+            if (has_scroll) {
+                const float total_h = static_cast<float>(menu_visible_tags_.size()) * MENU_TAG_ROW_H;
+                const float thumb_h = std::max(22.0f, list_h * (list_h / total_h));
+                const float max_s = menu_tag_max_scroll();
+                const float thumb_y = list_r.top + (max_s > 0.0f ? (menu_tag_scroll_ / max_s) * (list_h - thumb_h) : 0.0f);
+                cv.fill_round(rect(r.right - 7.0f, thumb_y + 2.0f, 3.0f, thumb_h - 4.0f), 1.5f, with_alpha(cv.theme().outline, 0.55f));
+            }
+        }
     }
 
     void menu_action(int a) {
@@ -4516,8 +4639,17 @@ private:
                 break;
             case IdMenuItem: menu_action(idx); return;
             case IdMenuTag: {
-                const std::string t = menu_tags_[idx];
-                set_tag(t, tag_state(t) != 2);
+                if (idx >= 0 && std::cmp_less(idx, menu_visible_tags_.size())) {
+                    const MenuTagRow row = menu_visible_tags_[static_cast<size_t>(idx)];
+                    if (row.is_create) {
+                        set_tag(row.tag, true);
+                        menu_field_.set(L"");
+                        rebuild_menu_tags(true);
+                    } else {
+                        set_tag(row.tag, tag_state(row.tag) != 2);
+                    }
+                    invalidate();
+                }
                 return;
             }
             case IdMenuField: {
@@ -4567,7 +4699,18 @@ private:
     void on_wheel(int delta, LPARAM lp) {
         if (fading_out_) return;
         clear_tooltip_now();
-        if (menu_open_) return;
+        if (menu_open_) {
+            const float max_s = menu_tag_max_scroll();
+            if (max_s > 0.0f) {
+                const float step = -(static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA)) * MENU_TAG_ROW_H;
+                const float next = std::clamp(menu_tag_scroll_ + step, 0.0f, max_s);
+                if (next != menu_tag_scroll_) {
+                    menu_tag_scroll_ = next;
+                    invalidate();
+                }
+            }
+            return;
+        }
         if (preview_valid()) {
             flush();
             POINT pt{};
@@ -4680,16 +4823,40 @@ private:
         }
         if (menu_open_) {
             bool handled = false;
-            if (vk == VK_RETURN) {
-                const std::string t = tag_key(menu_field_.text);
-                if (!t.empty()) {
+            if ((vk == VK_DOWN || vk == VK_UP) && !menu_visible_tags_.empty()) {
+                const int n = static_cast<int>(menu_visible_tags_.size());
+                if (menu_tag_sel_ < 0) {
+                    menu_tag_sel_ = vk == VK_DOWN ? 0 : n - 1;
+                } else {
+                    menu_tag_sel_ = (menu_tag_sel_ + (vk == VK_DOWN ? 1 : -1) + n) % n;
+                }
+                ensure_menu_tag_visible(menu_tag_sel_);
+            } else if (vk == VK_TAB) {
+                int target = menu_tag_sel_;
+                if (target < 0 && !menu_visible_tags_.empty()) target = 0;
+                if (target >= 0 && std::cmp_less(target, menu_visible_tags_.size()) && !menu_visible_tags_[static_cast<size_t>(target)].is_create) {
+                    menu_field_.set(to_wide(menu_visible_tags_[static_cast<size_t>(target)].tag));
+                    rebuild_menu_tags(true);
+                }
+            } else if (vk == VK_RETURN) {
+                if (menu_tag_sel_ >= 0 && std::cmp_less(menu_tag_sel_, menu_visible_tags_.size())) {
+                    const MenuTagRow row = menu_visible_tags_[static_cast<size_t>(menu_tag_sel_)];
+                    if (row.is_create || !menu_field_.text.empty()) {
+                        set_tag(row.tag, true);
+                        menu_field_.set(L"");
+                        rebuild_menu_tags(true);
+                    } else {
+                        set_tag(row.tag, tag_state(row.tag) != 2);
+                    }
+                } else if (const std::string t = tag_key(menu_field_.text); !t.empty()) {
                     set_tag(t, true);
                     menu_field_.set(L"");
+                    rebuild_menu_tags(true);
                 } else {
                     menu_action(ActOpen);
                 }
-            } else {
-                menu_field_.on_key(hwnd_, vk, handled);
+            } else if (menu_field_.on_key(hwnd_, vk, handled)) {
+                rebuild_menu_tags(true);
             }
             caret_reset();
             invalidate();
@@ -4786,6 +4953,7 @@ private:
         if (c == L'\r' || c == 27 || c == L'\t') return;
         if (menu_open_) {
             menu_field_.on_char(c);
+            rebuild_menu_tags(true);
             caret_reset();
             invalidate();
             return;
@@ -5337,7 +5505,10 @@ private:
     int menu_index_ = -1;
     D2D1_POINT_2F menu_at_{};
     TextField menu_field_;
-    std::vector<std::string> menu_tags_;
+    std::vector<std::string> menu_all_tags_;
+    std::vector<MenuTagRow> menu_visible_tags_;
+    int menu_tag_sel_ = -1;
+    float menu_tag_scroll_ = 0.0f;
 
     bool drop_open_ = false;
     bool drop_from_button_ = false;
