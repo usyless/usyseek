@@ -88,7 +88,7 @@ To avoid the massive idle resource consumption common to AI and Electron-based d
 - **Fullscreen Mode**: Expand instantly from the pill into an immersive edge-to-edge media exploration view.
 - **Uniform 16:10 Previews**: Crisp, uniform aspect ratio media cards with pinned bottom metadata (dimensions, file size, duration, and tags).
 - **Find Similar (Visual Cosine Search)**: Click the "Similar" button on any image or video card to search your library for visually and semantically related items.
-- **Interactive Media Previews**: Supports video and animated GIF playback directly in previews with seek controls, volume adjustment, and smooth image/preview zooming.
+- **Interactive Media Previews**: Supports video and animated GIF playback directly in previews with seek controls, volume adjustment, smooth image/preview zooming, and a configurable scroll wheel action (switch previews vs. zoom).
 - **Search History & Default Open Mode**: Navigate previous queries with text box history, and choose whether the app opens in Pill or Fullscreen mode by default.
 - **Themes & Liquid Glass**: Customize the interface with 9 built-in themes (including **Liquid Glass** and **Liquid Glass Rounder** with multi-monitor & DPI-aware live desktop refraction) or build your own in the **Theme Editor**.
 - **Directory Path Scoping & Exclusion**: Filter searches to specific folders or parent directories using `dir:...` (or path autocompletion), and exclude directories with `-dir:...` / `!dir:...` or quick-exclude from results.
@@ -97,8 +97,9 @@ To avoid the massive idle resource consumption common to AI and Electron-based d
 ### 🏷️ Interactive Tagging System
 - **Centralized Tags Database**: Tags are stored in a centralized database so your tags persist cleanly even when switching AI models.
 - **Single-Line Tag Strip**: Color-coordinated M3 assist chips with `+N` overflow badges and hover tooltips.
-- **Stamp Mode**: Toggle the Tag Ribbon to enter stamp mode—click any card in the grid to immediately add or remove the selected tag.
-- **`tag:<name>` Autocomplete**: Type `tag:` into the search box for real-time autocomplete suggestions with color dots and live item counts.
+- **Stamp Mode & Context Menu Tagging**: Toggle the Tag Ribbon to enter stamp mode—click any card in the grid to immediately add or remove the selected tag—or manage and create tags directly from a card's context menu.
+- **Tag Filters (`tag:<name>`)**: Filter results to require (`tag:<name>`) or exclude (`-tag:<name>` / `!tag:<name>`) specific tags, with real-time autocomplete showing color dots and live item counts.
+- **Tag Reference Search (`tag_ref:<name>`)**: Use a tag's items as visual embedding references rather than a strict filter—search for items visually similar to a tag with `tag_ref:<name>` (or `tag_reference:<name>`), or steer results away from it with `-tag_ref:<name>` / `!tag_ref:<name>`. Combines seamlessly with free-text queries, `similar:`, `dir:`, and `tag:` filters, with full autocomplete support.
 - **Custom Tag Palette**: Create custom tags with an 8-color tonal Material 3 palette.
 
 ### ⚡ Blazing Fast Indexing
@@ -120,7 +121,7 @@ To avoid the massive idle resource consumption common to AI and Electron-based d
 - **Zero-Setup Portable Python**: System-wide Python is **not required**. `usyseek` can download and bootstrap a self-contained portable Python runtime (via NuGet, supporting 3.14, 3.13, 3.12, 3.11) with one click from Settings, or use an existing `.venv`.
 - **Thumbnail Fit**: Show image thumbnails cropped to fill the tile (default) or as the whole image, letterboxed.
 - **Hardware Acceleration**: Configure hardware acceleration (ROCm / CUDA / CPU) with custom PyTorch arguments directly within the UI.
-- **Notifications, About & Auto-Updater**: Built-in notifications tab, About page, and automatic updates.
+- **Notifications, Index Reminders & Auto-Updater**: Built-in notifications tab, configurable stale-index reminder notifications (with a color-coded last-indexed freshness indicator), About page, and automatic updates.
 
 ### 🎨 Themes, Liquid Glass & Theme Editor
 
