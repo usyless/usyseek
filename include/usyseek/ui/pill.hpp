@@ -662,7 +662,7 @@ private:
     }
 
     static constexpr float HELP_W = 420.0f;
-    static constexpr float HELP_H = 268.0f;
+    static constexpr float HELP_H = 296.0f;
 
     [[nodiscard]] bool show_help() const noexcept {
         return help_pinned_ || raw_hover_id_ == IdHelpBtn || raw_hover_id_ == IdHelp || raw_hover_id_ == IdHelpItem;
@@ -2346,7 +2346,12 @@ private:
         size_t start = field_.caret;
         while (start > 0 && !iswspace(t[start - 1])) --start;
         const std::wstring_view tok = std::wstring_view{t}.substr(start, field_.caret - start);
-        for (const std::wstring_view p : {L"-tag:", L"!tag:", L"tag:"}) {
+        static constexpr std::array<std::wstring_view, 9> TAG_PREFIXES = {
+            L"-tag_reference:", L"!tag_reference:", L"tag_reference:",
+            L"-tag_ref:", L"!tag_ref:", L"tag_ref:",
+            L"-tag:", L"!tag:", L"tag:",
+        };
+        for (const std::wstring_view p : TAG_PREFIXES) {
             if (tok.size() >= p.size() && std::ranges::equal(tok.substr(0, p.size()), p, [](wchar_t a, wchar_t b) noexcept {
                     return std::towlower(a) == std::towlower(b);
                 })) {
@@ -2443,11 +2448,12 @@ private:
         const wchar_t* desc;
         const wchar_t* insert;
     };
-    static constexpr std::array<HelpRow, 8> HELP_ROWS = {{
+    static constexpr std::array<HelpRow, 9> HELP_ROWS = {{
         {.syntax=L"free text", .desc=L"Semantic search by meaning (CLIP)", .insert=L""},
         {.syntax=L"name:cat", .desc=L"File name contains prefix tokens", .insert=L"name:"},
         {.syntax=L"tag:fav", .desc=L"Require tag (\"quotes\" for spaces)", .insert=L"tag:"},
         {.syntax=L"-tag:wip", .desc=L"Exclude tag (or !tag:wip)", .insert=L"-tag:"},
+        {.syntax=L"tag_ref:dog", .desc=L"Visual match to tag (-tag_ref: to avoid)", .insert=L"tag_ref:"},
         {.syntax=L"dir:C:\\Photos", .desc=L"Search inside folder (or in:, bare path)", .insert=L"dir:"},
         {.syntax=L"-dir:C:\\Temp", .desc=L"Exclude folder from search (or !dir:)", .insert=L"-dir:"},
         {.syntax=L"similar:path", .desc=L"Visually similar to an indexed file", .insert=L"similar:"},

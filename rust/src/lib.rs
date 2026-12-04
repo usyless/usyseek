@@ -4,7 +4,7 @@
 mod svg;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,10 +18,10 @@ use qdrant_edge::{
     FacetRequestBuilder, FacetValue, FieldCondition, FieldIndexOperations, Filter, HnswIndexConfig,
     JsonPath, Match, Memory, NamedQuery, OrderBy, OrderByInterface, Payload, PayloadFieldSchema,
     PayloadOps, PayloadSchemaParams, PayloadSchemaType, PointId, PointInsertOperations,
-    PointOperations, PointStruct, PointStructPersisted, QueryEnum, QueryRequestBuilder,
-    RetrieveRequestBuilder, ScoringQuery, ScrollRequestBuilder, SearchParams, SetPayloadOp,
-    TextIndexParamsBuilder, TokenizerType, UpdateOperation, ValueVariants, VectorInternal,
-    VectorStorageDatatype, VectorStructInternal, WithPayloadInterface, WithVector,
+    PointOperations, PointStruct, PointStructPersisted, QueryBatchRequest, QueryEnum,
+    QueryRequestBuilder, RetrieveRequestBuilder, ScoringQuery, ScrollRequestBuilder, SearchParams,
+    SetPayloadOp, TextIndexParamsBuilder, TokenizerType, UpdateOperation, ValueVariants,
+    VectorInternal, VectorStorageDatatype, VectorStructInternal, WithPayloadInterface, WithVector,
 };
 use serde_json::{Map as JsonMap, Value as Json};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
@@ -692,8 +692,257 @@ pub unsafe extern "C" fn usy_qd_upsert(
     })
 }
 
-/// request: { "limit", "offset", "threshold", "filter", "fields": [..], "id": u64 (query by stored point) }
-/// vector/dim: optional query vector (dim == 0 -> use "id").
+const TAG_REF_SCROLL_PAGE: usize = 256;
+const MAX_TAG_REF_SAMPLES: usize = 1024;
+const BG_MEAN_SAMPLES: usize = 256;
+const ROCCHIO_GAMMA: f64 = 0.30;
+const ROCCHIO_MIN_BG: usize = 4;
+const ROCCHIO_FULL_BG: usize = 32;
+const MIN_FUSION_POOL: usize = 2000;
+
+struct QuerySignal {
+    vector: Vec<f32>,
+    positive: bool,
+}
+
+fn extract_dense_vector(v: Option<VectorStructInternal>) -> Option<Vec<f32>> {
+    match v {
+        Some(VectorStructInternal::Single(vec)) => Some(vec),
+        Some(VectorStructInternal::Named(mut m)) => match m.remove(DEFAULT_VECTOR_NAME) {
+            Some(VectorInternal::Dense(vec)) => Some(vec),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn l2_normalize(v: &mut [f32]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let mut norm_sq = 0.0f64;
+    for &x in v.iter() {
+        if !x.is_finite() {
+            return false;
+        }
+        norm_sq += f64::from(x) * f64::from(x);
+    }
+    let norm = norm_sq.sqrt();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return false;
+    }
+    let inv = 1.0 / norm;
+    for x in v.iter_mut() {
+        *x = (f64::from(*x) * inv) as f32;
+    }
+    true
+}
+
+fn dot_f32(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum()
+}
+
+fn log_sigmoid(z: f64) -> f64 {
+    if z >= 0.0 {
+        -(-z).exp().ln_1p()
+    } else {
+        z - z.exp().ln_1p()
+    }
+}
+
+fn parse_unique_strings(val: Option<&Json>) -> Vec<String> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str()
+            && !s.is_empty()
+            && seen.insert(s)
+        {
+            out.push(s.to_owned());
+        }
+    }
+    out
+}
+
+/// Computes the mean of up to `max_points` L2-normalized dense vectors matching `filter`.
+/// Scrolling in Qdrant's default `PointId` order is deterministic and uniform because point IDs
+/// are `rapidhash` digests of file paths.
+fn scroll_mean_vector(
+    shard: &EdgeShard,
+    filter: Option<Filter>,
+    max_points: usize,
+) -> Result<(Vec<f32>, usize), String> {
+    let mut sum: Vec<f64> = Vec::new();
+    let mut count: usize = 0;
+    let mut next_offset: Option<PointId> = None;
+
+    while count < max_points {
+        let page_limit = (max_points - count).min(TAG_REF_SCROLL_PAGE);
+        let mut b = ScrollRequestBuilder::new()
+            .limit(page_limit)
+            .with_payload(WithPayloadInterface::Bool(false))
+            .with_vector(WithVector::Bool(true));
+        if let Some(ref f) = filter {
+            b = b.filter(f.clone());
+        }
+        if let Some(off) = next_offset {
+            b = b.offset(off);
+        }
+        let (records, next_id) = shard.scroll(b.build()).map_err(err)?;
+        if records.is_empty() {
+            break;
+        }
+        for rec in records {
+            let Some(mut v) = extract_dense_vector(rec.vector) else {
+                continue;
+            };
+            if !l2_normalize(&mut v) {
+                continue;
+            }
+            if sum.is_empty() {
+                sum.resize(v.len(), 0.0);
+            } else if sum.len() != v.len() {
+                return Err("inconsistent vector dimensions in collection".into());
+            }
+            for (acc, &val) in sum.iter_mut().zip(v.iter()) {
+                *acc += f64::from(val);
+            }
+            count += 1;
+            if count >= max_points {
+                break;
+            }
+        }
+        next_offset = next_id;
+        if next_offset.is_none() {
+            break;
+        }
+    }
+
+    if count == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let inv = 1.0 / (count as f64);
+    let mean: Vec<f32> = sum.into_iter().map(|x| (x * inv) as f32).collect();
+    Ok((mean, count))
+}
+
+/// Builds a Rocchio tag-reference vector: `normalize(tag_mean - gamma * bg_mean)`.
+/// Subtracting the dataset background mean cancels CLIP's narrow-cone anisotropy and shared
+/// library style bias without aggressively penalizing untagged positives.
+fn rocchio_vector(
+    tag_mean: &[f32],
+    bg_mean: Option<&[f32]>,
+    bg_count: usize,
+) -> Result<Vec<f32>, String> {
+    if tag_mean.is_empty() {
+        return Err("empty tag mean vector".into());
+    }
+    let gamma = if bg_count >= ROCCHIO_MIN_BG {
+        ROCCHIO_GAMMA * (bg_count.min(ROCCHIO_FULL_BG) as f64 / ROCCHIO_FULL_BG as f64)
+    } else {
+        0.0
+    };
+
+    if gamma > 0.0
+        && let Some(bg) = bg_mean
+        && bg.len() == tag_mean.len()
+    {
+        let mut shifted: Vec<f32> = tag_mean
+            .iter()
+            .zip(bg.iter())
+            .map(|(&p, &n)| (f64::from(p) - gamma * f64::from(n)) as f32)
+            .collect();
+        if dot_f32(&shifted, tag_mean) > 0.0 && l2_normalize(&mut shifted) {
+            return Ok(shifted);
+        }
+    }
+
+    let mut fallback = tag_mean.to_vec();
+    if !l2_normalize(&mut fallback) {
+        return Err("tag reference vectors cancel out to zero".into());
+    }
+    Ok(fallback)
+}
+
+/// Late score fusion over a candidate pool: computes exact cosine similarity per signal,
+/// z-score normalizes each signal across the pool (eliminating the CLIP text/image modality gap),
+/// and combines signals via geometric mean of sigmoids (soft-AND).
+fn fuse_signals(candidates: &[(PointId, Vec<f32>)], signals: &[QuerySignal]) -> Vec<(PointId, f32)> {
+    let n = candidates.len();
+    if n == 0 || signals.is_empty() {
+        return Vec::new();
+    }
+    let mut acc_log = vec![0.0f64; n];
+    let mut raw = vec![0.0f64; n];
+
+    for sig in signals {
+        let mut mean = 0.0f64;
+        let mut m2 = 0.0f64;
+        for (i, (_, vec)) in candidates.iter().enumerate() {
+            let s = dot_f32(vec, &sig.vector);
+            raw[i] = s;
+            let k = (i + 1) as f64;
+            let delta = s - mean;
+            mean += delta / k;
+            let delta2 = s - mean;
+            m2 += delta * delta2;
+        }
+        let std_dev = if n > 1 {
+            (m2 / (n as f64)).sqrt()
+        } else {
+            0.0
+        };
+        let inv_std = if std_dev > 1e-6 { 1.0 / std_dev } else { 0.0 };
+        let sign = if sig.positive { 1.0 } else { -1.0 };
+
+        for (acc, &s) in acc_log.iter_mut().zip(raw.iter()) {
+            let z = sign * (s - mean) * inv_std;
+            *acc += log_sigmoid(z);
+        }
+    }
+
+    let inv_signals = 1.0 / (signals.len() as f64);
+    let mut scored: Vec<(PointId, f32)> = candidates
+        .iter()
+        .zip(acc_log.iter())
+        .map(|((id, _), &ls)| (*id, (ls * inv_signals).exp() as f32))
+        .collect();
+    scored.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| id_to_u64(a.0).cmp(&id_to_u64(b.0)))
+    });
+    scored
+}
+
+fn serialize_scored_points(
+    points: impl IntoIterator<Item = (PointId, f32, Option<Payload>)>,
+    cap_hint: usize,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(16 + cap_hint * 128);
+    buf.extend_from_slice(b"{\"points\":[");
+    for (i, (id, score, payload)) in points.into_iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        let _ = write!(buf, "{{\"id\":{},\"s\":", id_to_u64(id));
+        serde_json::to_writer(&mut buf, &score).map_err(err)?;
+        buf.extend_from_slice(b",\"p\":");
+        write_payload_json(&mut buf, payload)?;
+        buf.push(b'}');
+    }
+    buf.extend_from_slice(b"]}");
+    Ok(buf)
+}
+
+/// request: { "limit", "offset", "threshold", "filter", "fields": [..], "id": u64 (query by stored point),
+///            "tag_refs": [..], "not_tag_refs": [..] }
+/// vector/dim: optional query vector (can be combined with "id", "tag_refs", and "not_tag_refs").
 ///
 /// # Safety
 ///
@@ -711,7 +960,7 @@ pub unsafe extern "C" fn usy_qd_query(
     let request = request.as_str();
     run_bytes(out, || {
         let q = unsafe { qdrant_ref(q) }?;
-        let mut vector: Vec<f32> = if dim > 0 {
+        let text_vec: Vec<f32> = if dim > 0 {
             unsafe { slice_from(vector, dim) }?.to_vec()
         } else {
             Vec::new()
@@ -719,68 +968,231 @@ pub unsafe extern "C" fn usy_qd_query(
         let req: Json = serde_json::from_str(request).map_err(err)?;
         let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
         let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let threshold = req.get("threshold").and_then(|v| v.as_f64()).map(|t| t as f32);
+        let filter = build_filter(req.get("filter"))?;
+        let payload_sel = payload_selector(req.get("fields"))?;
 
         let shard = q.get_or_load_shard(name)?;
-        if vector.is_empty() {
-            if let Some(id) = req.get("id").and_then(|v| v.as_u64()) {
-                let records = shard
-                    .retrieve(
-                        RetrieveRequestBuilder::new(vec![PointId::NumId(id)])
-                            .with_payload(WithPayloadInterface::Bool(false))
-                            .with_vector(WithVector::Bool(true))
-                            .build(),
-                    )
-                    .map_err(err)?;
-                let rec = records
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| "query point not found".to_string())?;
-                vector = match rec.vector {
-                    Some(VectorStructInternal::Single(v)) => v,
-                    Some(VectorStructInternal::Named(mut m)) => match m.remove(DEFAULT_VECTOR_NAME)
-                    {
-                        Some(VectorInternal::Dense(v)) => v,
-                        _ => return Err("query point has no dense vector".into()),
-                    },
-                    _ => return Err("query point has no dense vector".into()),
+        let mut signals: Vec<QuerySignal> = Vec::new();
+
+        if !text_vec.is_empty() {
+            let mut v = text_vec;
+            if !l2_normalize(&mut v) {
+                return Err("query vector is zero or non-finite".into());
+            }
+            signals.push(QuerySignal {
+                vector: v,
+                positive: true,
+            });
+        }
+
+        if let Some(id) = req.get("id").and_then(|v| v.as_u64()) {
+            let records = shard
+                .retrieve(
+                    RetrieveRequestBuilder::new(vec![PointId::NumId(id)])
+                        .with_payload(WithPayloadInterface::Bool(false))
+                        .with_vector(WithVector::Bool(true))
+                        .build(),
+                )
+                .map_err(err)?;
+            let rec = records
+                .into_iter()
+                .next()
+                .ok_or_else(|| "query point not found".to_string())?;
+            let mut v = extract_dense_vector(rec.vector)
+                .ok_or_else(|| "query point has no dense vector".to_string())?;
+            if !l2_normalize(&mut v) {
+                return Err("query point vector is zero or non-finite".into());
+            }
+            signals.push(QuerySignal {
+                vector: v,
+                positive: true,
+            });
+        }
+
+        let tag_refs = parse_unique_strings(req.get("tag_refs"));
+        let not_tag_refs = parse_unique_strings(req.get("not_tag_refs"));
+        if !tag_refs.is_empty() || !not_tag_refs.is_empty() {
+            let bg_filter = Filter {
+                should: None,
+                min_should: None,
+                must: None,
+                must_not: Some(vec![field_match(
+                    F_TAGS,
+                    Match::new_any(AnyVariants::Strings(
+                        tag_refs
+                            .iter()
+                            .chain(not_tag_refs.iter())
+                            .cloned()
+                            .collect(),
+                    )),
+                )?]),
+            };
+            let (bg_mean, bg_count) =
+                scroll_mean_vector(&shard, Some(bg_filter), BG_MEAN_SAMPLES)?;
+            let bg_slice = (!bg_mean.is_empty()).then_some(bg_mean.as_slice());
+
+            let build_tag_signal = |tag: &str, positive: bool| -> Result<QuerySignal, String> {
+                let tag_filter = Filter {
+                    should: None,
+                    min_should: None,
+                    must: Some(vec![field_match(
+                        F_TAGS,
+                        Match::new_value(ValueVariants::String(tag.to_owned())),
+                    )?]),
+                    must_not: None,
                 };
-            } else {
-                return Err("no query vector".into());
+                let (tag_mean, tag_count) =
+                    scroll_mean_vector(&shard, Some(tag_filter), MAX_TAG_REF_SAMPLES)?;
+                if tag_count == 0 {
+                    return Err(format!("No indexed media with tag '{tag}'"));
+                }
+                let vec = rocchio_vector(&tag_mean, bg_slice, bg_count)?;
+                Ok(QuerySignal {
+                    vector: vec,
+                    positive,
+                })
+            };
+
+            for tag in &tag_refs {
+                signals.push(build_tag_signal(tag, true)?);
+            }
+            for tag in &not_tag_refs {
+                signals.push(build_tag_signal(tag, false)?);
             }
         }
 
-        let mut b = QueryRequestBuilder::new(limit)
-            .offset(offset)
-            .query(ScoringQuery::Vector(QueryEnum::Nearest(
-                NamedQuery::default_dense(vector),
-            )))
-            .with_payload(payload_selector(req.get("fields"))?)
-            .with_vector(WithVector::Bool(false))
-            .params(SearchParams {
-                exact: true,
-                ..Default::default()
-            });
-        if let Some(t) = req.get("threshold").and_then(|v| v.as_f64()) {
-            b = b.score_threshold(t as f32);
+        if signals.is_empty() {
+            return Err("no query vector".into());
         }
-        if let Some(f) = build_filter(req.get("filter"))? {
-            b = b.filter(f);
+        let expected_dim = signals[0].vector.len();
+        if signals.iter().any(|s| s.vector.len() != expected_dim) {
+            return Err("query signal vector dimension mismatch".into());
         }
-        let res = shard.query(b.build()).map_err(err)?;
-        let mut buf = Vec::with_capacity(16 + res.len() * 128);
-        buf.extend_from_slice(b"{\"points\":[");
-        for (i, p) in res.into_iter().enumerate() {
-            if i > 0 {
-                buf.push(b',');
+
+        // Single-signal fast path: direct exact scan with native pagination.
+        if signals.len() == 1 {
+            let mut qvec = signals.pop().unwrap();
+            if !qvec.positive {
+                for x in &mut qvec.vector {
+                    *x = -*x;
+                }
             }
-            let _ = write!(buf, "{{\"id\":{},\"s\":", id_to_u64(p.id));
-            serde_json::to_writer(&mut buf, &p.score).map_err(err)?;
-            buf.extend_from_slice(b",\"p\":");
-            write_payload_json(&mut buf, p.payload)?;
-            buf.push(b'}');
+            let mut b = QueryRequestBuilder::new(limit)
+                .offset(offset)
+                .query(ScoringQuery::Vector(QueryEnum::Nearest(
+                    NamedQuery::default_dense(qvec.vector),
+                )))
+                .with_payload(payload_sel)
+                .with_vector(WithVector::Bool(false))
+                .params(SearchParams {
+                    exact: true,
+                    ..Default::default()
+                });
+            if let Some(t) = threshold {
+                b = b.score_threshold(t);
+            }
+            if let Some(f) = filter {
+                b = b.filter(f);
+            }
+            let res = shard.query(b.build()).map_err(err)?;
+            let n = res.len();
+            return serialize_scored_points(
+                res.into_iter().map(|p| (p.id, p.score, p.payload)),
+                n,
+            );
         }
-        buf.extend_from_slice(b"]}");
-        Ok(buf)
+
+        if limit == 0 {
+            return Ok(br#"{"points":[]}"#.to_vec());
+        }
+
+        // Multi-signal path: batched prefetch over positive signals (or negated negative signals
+        // if no positive signals exist), then exact z-score soft-AND fusion over the union.
+        let needed = offset.saturating_add(limit);
+        let pool_per_signal = needed.saturating_mul(4).max(MIN_FUSION_POOL);
+        let has_positive = signals.iter().any(|s| s.positive);
+
+        let mut prefetch_queries = Vec::new();
+        for sig in &signals {
+            if has_positive && !sig.positive {
+                continue;
+            }
+            let qvec = if sig.positive {
+                sig.vector.clone()
+            } else {
+                sig.vector.iter().map(|&x| -x).collect()
+            };
+            let mut b = QueryRequestBuilder::new(pool_per_signal)
+                .query(ScoringQuery::Vector(QueryEnum::Nearest(
+                    NamedQuery::default_dense(qvec),
+                )))
+                .with_payload(WithPayloadInterface::Bool(false))
+                .with_vector(WithVector::Bool(true))
+                .params(SearchParams {
+                    exact: true,
+                    ..Default::default()
+                });
+            if let Some(ref f) = filter {
+                b = b.filter(f.clone());
+            }
+            prefetch_queries.push(b.build());
+        }
+
+        let batch_results = shard
+            .query_batch(QueryBatchRequest::new(prefetch_queries))
+            .map_err(err)?;
+
+        let mut seen_ids: HashSet<PointId> = HashSet::new();
+        let mut candidates: Vec<(PointId, Vec<f32>)> = Vec::new();
+        for list in batch_results {
+            for pt in list {
+                if !seen_ids.insert(pt.id) {
+                    continue;
+                }
+                let Some(mut v) = extract_dense_vector(pt.vector) else {
+                    continue;
+                };
+                if v.len() == expected_dim && l2_normalize(&mut v) {
+                    candidates.push((pt.id, v));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(br#"{"points":[]}"#.to_vec());
+        }
+
+        let mut scored = fuse_signals(&candidates, &signals);
+        if let Some(t) = threshold {
+            scored.retain(|(_, s)| *s >= t);
+        }
+        if offset >= scored.len() {
+            return Ok(br#"{"points":[]}"#.to_vec());
+        }
+        let end = offset.saturating_add(limit).min(scored.len());
+        let page = &scored[offset..end];
+
+        let page_ids: Vec<PointId> = page.iter().map(|(id, _)| *id).collect();
+        let records = shard
+            .retrieve(
+                RetrieveRequestBuilder::new(page_ids)
+                    .with_payload(payload_sel)
+                    .with_vector(WithVector::Bool(false))
+                    .build(),
+            )
+            .map_err(err)?;
+        let mut payload_map: HashMap<PointId, Option<Payload>> =
+            HashMap::with_capacity(records.len());
+        for rec in records {
+            payload_map.insert(rec.id, rec.payload);
+        }
+
+        serialize_scored_points(
+            page.iter()
+                .map(|&(id, score)| (id, score, payload_map.remove(&id).flatten())),
+            page.len(),
+        )
     })
 }
 
@@ -1602,6 +2014,185 @@ mod tests {
             0
         );
         unsafe { usy_buf_free(buf) };
+
+        unsafe { usy_qd_free(q) };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rocchio_removes_shared_background_and_handles_edge_cases() {
+        // Shared library background component in dim 3:
+        // dogs = [0.6, 0, 0, 0.8], cats = [0, 0.6, 0, 0.8], birds = [0, 0, 0.6, 0.8]
+        let tag_mean = [0.6f32, 0.0, 0.0, 0.8];
+        let bg_mean = [0.0f32, 0.3, 0.3, 0.8];
+
+        let raw_centroid = rocchio_vector(&tag_mean, None, 0).unwrap();
+        let rocchio = rocchio_vector(&tag_mean, Some(&bg_mean), 32).unwrap();
+
+        let dog = [0.6f32, 0.0, 0.0, 0.8];
+        let cat = [0.0f32, 0.6, 0.0, 0.8];
+
+        let raw_gap = dot_f32(&raw_centroid, &dog) - dot_f32(&raw_centroid, &cat);
+        let rocchio_gap = dot_f32(&rocchio, &dog) - dot_f32(&rocchio, &cat);
+        assert!(
+            rocchio_gap > raw_gap + 0.08,
+            "expected Rocchio to widen dog-vs-cat separation (raw={raw_gap}, rocchio={rocchio_gap})"
+        );
+
+        // Degenerate case where bg cancels tag_mean falls back cleanly to normalized tag_mean
+        let tiny_tag = [0.1f32, 0.0, 0.0, 0.0];
+        let huge_bg = [1.0f32, 0.0, 0.0, 0.0];
+        let fallback = rocchio_vector(&tiny_tag, Some(&huge_bg), 32).unwrap();
+        assert!((fallback[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tag_ref_single_and_combined_late_score_fusion() {
+        let root = std::env::temp_dir().join(format!("usyseek_tag_ref_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let root_str = root.to_string_lossy().into_owned();
+        let ustr = |s: &str| UsyStr {
+            ptr: s.as_ptr(),
+            len: s.len(),
+        };
+
+        let mut buf = usy_buf_empty();
+        let q = unsafe { usy_qd_open(ustr(&root_str), &mut buf) };
+        unsafe { usy_buf_free(buf) };
+        assert!(!q.is_null());
+
+        let mut buf = usy_buf_empty();
+        assert_eq!(
+            unsafe { usy_qd_ensure_collection(q, ustr("clip_model"), 5, &mut buf) },
+            0
+        );
+        unsafe { usy_buf_free(buf) };
+
+        // 5D toy CLIP embedding space:
+        //   dim 0 = dog, dim 1 = jumping, dim 2 = cartoon,
+        //   dim 3 = shared image-library cone/background,
+        //   dim 4 = text-tower modality gap axis (orthogonal to image embeddings, producing
+        //           realistic ~0.0-0.25 text-image cosines vs ~0.4-0.95 image-image cosines)
+        let norm = |mut v: [f32; 5]| -> [f32; 5] {
+            assert!(l2_normalize(&mut v));
+            v
+        };
+        let rows: &[(u64, [f32; 5], &str)] = &[
+            // 1, 2: tagged "dog" (sitting dogs)
+            (1, norm([0.85, 0.00, 0.00, 0.50, 0.0]), r#"{"p":"C:/dog1.jpg","n":"dog1.jpg","t":["dog"]}"#),
+            (2, norm([0.80, 0.05, 0.00, 0.55, 0.0]), r#"{"p":"C:/dog2.jpg","n":"dog2.jpg","t":["dog"]}"#),
+            // 3: untagged sitting dog
+            (3, norm([0.82, 0.00, 0.00, 0.52, 0.0]), r#"{"p":"C:/dog_sit.jpg","n":"dog_sit.jpg","t":[]}"#),
+            // 4: untagged JUMPING DOG (matches both "jumping" and tag_ref:dog!)
+            (4, norm([0.65, 0.65, 0.00, 0.40, 0.0]), r#"{"p":"C:/dog_jump.jpg","n":"dog_jump.jpg","t":[]}"#),
+            // 5: untagged jumping person (matches "jumping", NOT dog)
+            (5, norm([0.00, 0.85, 0.00, 0.50, 0.0]), r#"{"p":"C:/person_jump.jpg","n":"person_jump.jpg","t":[]}"#),
+            // 6: cartoon jumping dog (tagged "cartoon" too -> penalized by -tag_ref:cartoon)
+            (6, norm([0.60, 0.60, 0.85, 0.25, 0.0]), r#"{"p":"C:/cartoon_dog_jump.jpg","n":"cartoon_dog_jump.jpg","t":["cartoon"]}"#),
+            // 7, 8, 9, 10: unrelated background photos (for Rocchio background mean)
+            (7, norm([0.00, 0.00, 0.10, 0.99, 0.0]), r#"{"p":"C:/bg1.jpg","n":"bg1.jpg","t":[]}"#),
+            (8, norm([0.05, 0.05, 0.00, 0.99, 0.0]), r#"{"p":"C:/bg2.jpg","n":"bg2.jpg","t":[]}"#),
+            (9, norm([0.00, 0.10, 0.05, 0.99, 0.0]), r#"{"p":"C:/bg3.jpg","n":"bg3.jpg","t":[]}"#),
+            (10, norm([0.00, 0.00, 0.90, 0.40, 0.0]), r#"{"p":"C:/cartoon1.jpg","n":"cartoon1.jpg","t":["cartoon"]}"#),
+        ];
+
+        let ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
+        let vecs: Vec<f32> = rows.iter().flat_map(|r| r.1).collect();
+        let payloads = format!(
+            "[{}]",
+            rows.iter().map(|r| r.2).collect::<Vec<_>>().join(",")
+        );
+        let mut buf = usy_buf_empty();
+        assert_eq!(
+            unsafe {
+                usy_qd_upsert(
+                    q,
+                    ustr("clip_model"),
+                    ids.as_ptr(),
+                    ids.len(),
+                    vecs.as_ptr(),
+                    5,
+                    ustr(&payloads),
+                    &mut buf,
+                )
+            },
+            0
+        );
+        unsafe { usy_buf_free(buf) };
+
+        let query_json = |vec: Option<&[f32]>, req: &str| -> Result<Json, String> {
+            let mut buf = usy_buf_empty();
+            let (ptr, dim) = match vec {
+                Some(v) => (v.as_ptr(), v.len()),
+                None => (ptr::null(), 0),
+            };
+            let rc = unsafe {
+                usy_qd_query(q, ustr("clip_model"), ptr, dim, ustr(req), &mut buf)
+            };
+            let bytes = unsafe { slice::from_raw_parts(buf.ptr, buf.len) }.to_vec();
+            unsafe { usy_buf_free(buf) };
+            if rc == 0 {
+                Ok(serde_json::from_slice(&bytes).unwrap())
+            } else {
+                Err(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        // 1. Missing tag returns a helpful error
+        let missing_err = query_json(None, r#"{"limit":10,"tag_refs":["unicorn"]}"#).unwrap_err();
+        assert!(
+            missing_err.contains("unicorn"),
+            "unexpected error: {missing_err}"
+        );
+
+        // 2. Pure tag_ref:dog with -tag:dog finds untagged dogs first (id 3, then id 4)
+        let res = query_json(
+            None,
+            r#"{"limit":10,"tag_refs":["dog"],"filter":{"tags_none":["dog"]},"fields":["n"]}"#,
+        )
+        .unwrap();
+        let pts = res["points"].as_array().unwrap();
+        assert_eq!(pts[0]["id"], 3);
+        assert_eq!(pts[1]["id"], 4);
+
+        // 3. Combined query: "jumping" text (simulated with realistic narrow CLIP text-cone
+        //    scale: dim 1 = 0.28, dim 4 = 0.96 -> max text-image cosine ~0.24) + tag_ref:dog
+        //    + -tag_ref:cartoon. Late z-score soft-AND fusion must rank real jumping dog (id 4)
+        //    #1, beating sitting dogs (1,2,3), jumping person (5), and cartoon jumping dog (6).
+        let text_jumping = norm([0.0, 0.28, 0.0, 0.0, 0.96]);
+        let res = query_json(
+            Some(&text_jumping),
+            r#"{"limit":10,"tag_refs":["dog"],"not_tag_refs":["cartoon"],"fields":["n"]}"#,
+        )
+        .unwrap();
+        let pts = res["points"].as_array().unwrap();
+        assert_eq!(pts[0]["id"], 4, "expected real jumping dog #1, got {pts:?}");
+        let pos_real_jump = pts.iter().position(|p| p["id"] == 4).unwrap();
+        let pos_cartoon_jump = pts.iter().position(|p| p["id"] == 6).unwrap();
+        assert!(
+            pos_real_jump < pos_cartoon_jump,
+            "expected real jumping dog before cartoon jumping dog"
+        );
+
+        // 4. Deterministic pagination on multi-signal query
+        let page1 = query_json(
+            Some(&text_jumping),
+            r#"{"limit":3,"offset":0,"tag_refs":["dog"],"fields":["n"]}"#,
+        )
+        .unwrap();
+        let page2 = query_json(
+            Some(&text_jumping),
+            r#"{"limit":3,"offset":3,"tag_refs":["dog"],"fields":["n"]}"#,
+        )
+        .unwrap();
+        let full = query_json(
+            Some(&text_jumping),
+            r#"{"limit":6,"offset":0,"tag_refs":["dog"],"fields":["n"]}"#,
+        )
+        .unwrap();
+        let mut combined = page1["points"].as_array().unwrap().clone();
+        combined.extend(page2["points"].as_array().unwrap().iter().cloned());
+        assert_eq!(combined, *full["points"].as_array().unwrap());
 
         unsafe { usy_qd_free(q) };
         let _ = fs::remove_dir_all(&root);

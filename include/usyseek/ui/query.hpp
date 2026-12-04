@@ -25,6 +25,7 @@ namespace usyseek::ui {
 // Query language
 //   free text          semantic search
 //   tag:x  -tag:x      require / exclude a tag ("quoted values" allowed)
+//   tag_ref:x          visual match using embeddings of tag x (alias: tag_reference:, -tag_ref: to avoid)
 //   similar:<path>     visually similar to an indexed file
 //   name:x             file name contains (prefix tokens)
 //   dir:<path> / a bare path   restrict to a folder (recursive)
@@ -36,6 +37,8 @@ struct ParsedQuery {
     std::wstring text;
     std::vector<std::string> tags;
     std::vector<std::string> not_tags;
+    std::vector<std::string> tag_refs;
+    std::vector<std::string> not_tag_refs;
     std::vector<std::string> dirs;
     std::vector<std::string> not_dirs;
     std::vector<std::string> names;
@@ -44,7 +47,8 @@ struct ParsedQuery {
     std::optional<std::wstring> unknown_type;
 
     [[nodiscard]] bool empty() const noexcept {
-        return text.empty() && tags.empty() && not_tags.empty() && dirs.empty() && not_dirs.empty() && names.empty() && !similar && !kind && !unknown_type;
+        return text.empty() && tags.empty() && not_tags.empty() && tag_refs.empty() && not_tag_refs.empty() &&
+               dirs.empty() && not_dirs.empty() && names.empty() && !similar && !kind && !unknown_type;
     }
 };
 
@@ -97,8 +101,13 @@ namespace detail {
 }
 
 [[nodiscard]] inline bool is_modifier_prefix(std::wstring_view s) noexcept {
-    static constexpr std::array<std::wstring_view, 12> MODIFIERS = {
-        L"similar:", L"-tag:", L"!tag:", L"tag:", L"name:", L"type:", L"-dir:", L"!dir:", L"dir:", L"-in:", L"!in:", L"in:",
+    static constexpr std::array<std::wstring_view, 18> MODIFIERS = {
+        L"similar:",
+        L"-tag_reference:", L"!tag_reference:", L"tag_reference:",
+        L"-tag_ref:", L"!tag_ref:", L"tag_ref:",
+        L"-tag:", L"!tag:", L"tag:",
+        L"name:", L"type:",
+        L"-dir:", L"!dir:", L"dir:", L"-in:", L"!in:", L"in:",
     };
     return std::ranges::any_of(MODIFIERS, [s](std::wstring_view m) noexcept {
         return starts_with_ascii_ci(s, m);
@@ -171,6 +180,22 @@ namespace detail {
                 if (v.starts_with(L"\\\\?\\")) v.erase(0, 4);
                 if (!v.empty()) out.similar = std::move(v);
             }
+            continue;
+        }
+        if (starts(L"-tag_reference:") || starts(L"!tag_reference:")) {
+            if (auto key = tag_key(read_value(i + 15)); !key.empty()) out.not_tag_refs.push_back(std::move(key));
+            continue;
+        }
+        if (starts(L"tag_reference:")) {
+            if (auto key = tag_key(read_value(i + 14)); !key.empty()) out.tag_refs.push_back(std::move(key));
+            continue;
+        }
+        if (starts(L"-tag_ref:") || starts(L"!tag_ref:")) {
+            if (auto key = tag_key(read_value(i + 9)); !key.empty()) out.not_tag_refs.push_back(std::move(key));
+            continue;
+        }
+        if (starts(L"tag_ref:")) {
+            if (auto key = tag_key(read_value(i + 8)); !key.empty()) out.tag_refs.push_back(std::move(key));
             continue;
         }
         if (starts(L"-tag:") || starts(L"!tag:")) {

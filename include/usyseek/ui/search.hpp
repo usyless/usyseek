@@ -862,14 +862,16 @@ private:
         const std::string& coll = s.model_name;
         std::string err;
 
-        if (q.similar || !q.text.empty()) {
+        if (q.similar || !q.text.empty() || !q.tag_refs.empty() || !q.not_tag_refs.empty()) {
             res->semantic = true;
             QueryRequest qr;
             qr.limit = PAGE;
             qr.offset = r.offset;
             qr.fields = fields;
+            qr.tag_refs = q.tag_refs;
+            qr.not_tag_refs = q.not_tag_refs;
             if (has_filter) qr.filter = f;
-            std::optional<DbPoints> pts;
+
             std::optional<uint64_t> self_id;
             if (q.similar) {
                 const uint64_t target_id = path_id(*q.similar);
@@ -879,8 +881,10 @@ private:
                 }
                 self_id = target_id;
                 qr.id = target_id;
-                pts = db_.query(coll, {}, qr, &err);
-            } else {
+            }
+
+            std::vector<float> text_vec;
+            if (!q.text.empty()) {
                 std::wstring enc_err;
                 auto v = encoder_.encode(q.text, &enc_err, [this] noexcept {
                     return stopping_atomic_.load(std::memory_order_acquire) || is_indexer_db_wanted();
@@ -897,8 +901,10 @@ private:
                     res->error = L"Database unavailable while indexing";
                     return res;
                 }
-                pts = db_.query(coll, *v, qr, &err);
+                text_vec = std::move(*v);
             }
+
+            auto pts = db_.query(coll, text_vec, qr, &err);
             if (!pts) {
                 res->error = to_wide(err);
                 return res;

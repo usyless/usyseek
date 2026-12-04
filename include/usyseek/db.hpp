@@ -86,6 +86,8 @@ struct QueryRequest {
     std::optional<uint64_t> id;
     std::optional<DbFilter> filter;
     std::span<const std::string_view> fields;
+    std::span<const std::string> tag_refs;
+    std::span<const std::string> not_tag_refs;
 };
 
 struct ScrollRequest {

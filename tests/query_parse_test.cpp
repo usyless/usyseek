@@ -178,6 +178,45 @@ void test_similar_parsing() {
     }
 }
 
+void test_tag_ref_parsing() {
+    {
+        const ParsedQuery q = parse_query(L"tag_ref:dog");
+        CHECK(!q.empty());
+        CHECK(q.text.empty());
+        CHECK(q.tag_refs == (std::vector<std::string>{"dog"}));
+        CHECK(q.not_tag_refs.empty());
+    }
+    {
+        const ParsedQuery q = parse_query(L"jumping tag_ref:Dog tag_reference:\"Golden Retriever\" -tag_ref:Cartoon !tag_reference:\"Low Res\"");
+        CHECK(q.text == L"jumping");
+        CHECK(q.tag_refs == (std::vector<std::string>{"dog", "golden retriever"}));
+        CHECK(q.not_tag_refs == (std::vector<std::string>{"cartoon", "low res"}));
+    }
+    {
+        const ParsedQuery q = parse_query(L"TAG_REF:cat -TAG_REF:blurry !TAG_REF:dark TAG_REFERENCE:pet");
+        CHECK(q.tag_refs == (std::vector<std::string>{"cat", "pet"}));
+        CHECK(q.not_tag_refs == (std::vector<std::string>{"blurry", "dark"}));
+    }
+    {
+        // Empty tag_ref modifiers are ignored
+        const ParsedQuery q = parse_query(L"tag_ref: tag_reference: -tag_ref: !tag_ref: -tag_reference: !tag_reference: tag_ref:\"   \"");
+        CHECK(q.empty());
+    }
+    {
+        // Unquoted paths stop cleanly before tag_ref: / tag_reference: / -tag_ref:
+        const ParsedQuery q = parse_query(L"dir:C:\\My Photos\\Pets tag_ref:dog -tag:dog");
+        CHECK(q.dirs == (std::vector<std::string>{"c:\\my photos\\pets"}));
+        CHECK(q.tag_refs == (std::vector<std::string>{"dog"}));
+        CHECK(q.not_tags == (std::vector<std::string>{"dog"}));
+    }
+    {
+        const ParsedQuery q = parse_query(L"similar:C:\\My Photos\\pose.jpg -tag_ref:cartoon tag_reference:dog");
+        CHECK(q.similar.has_value() && *q.similar == L"C:\\My Photos\\pose.jpg");
+        CHECK(q.not_tag_refs == (std::vector<std::string>{"cartoon"}));
+        CHECK(q.tag_refs == (std::vector<std::string>{"dog"}));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -187,6 +226,7 @@ int main() {
         test_whitespace_and_empty_values();
         test_dir_and_bare_path_parsing();
         test_similar_parsing();
+        test_tag_ref_parsing();
     } catch (...) {
         (void)std::fputs("query_parse_test: unexpected exception\n", stderr);
         return 1;
