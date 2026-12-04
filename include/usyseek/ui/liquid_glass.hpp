@@ -1880,6 +1880,8 @@ public:
         seeded_gdi_ = false;
         scene_active_ = false;
         scene_ready_ = false;
+        scene_has_content_ = false;
+        scene_content_w_ = scene_content_h_ = 0;
         end_drag();
         sizemove_ = false;
         win_bmp_w_ = win_bmp_h_ = 0;
@@ -2042,6 +2044,8 @@ public:
     bool begin_scene(Canvas& cv, WindowTarget& target) noexcept {
         scene_active_ = false;
         scene_ready_ = false;
+        scene_has_content_ = false;
+        scene_content_w_ = scene_content_h_ = 0;
         scene_prev_target_.reset();
         scene_saved_clip_.reset();
         if (!target.ready() || !target.target_bitmap()) return false;
@@ -2093,9 +2097,30 @@ public:
         dc->SetTarget(prev_target ? prev_target.get() : target.target_bitmap());
         if (saved_clip) dc->PushAxisAlignedClip(*saved_clip, D2D1_ANTIALIAS_MODE_ALIASED);
         scene_ready_ = flush_ok;
+        scene_has_content_ = flush_ok;
+        scene_content_w_ = target.pixel_width();
+        scene_content_h_ = target.pixel_height();
         const D2D1_SIZE_F sz = target.size();
         const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, sz.width, sz.height);
         dc->DrawBitmap(scene_bmp_.get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &full);
+    }
+
+    /// True when `scene_bmp_` holds a valid full-window scene matching `target`'s current dimensions and environment.
+    [[nodiscard]] bool has_cached_scene(const WindowTarget& target) const noexcept {
+        return scene_bmp_ != nullptr && scene_has_content_ && !scene_active_ &&
+               scene_dpi_ == target.dpi() && scene_epoch_ == target.target_epoch() &&
+               scene_fmt_ == target.pixel_format() &&
+               scene_content_w_ == target.pixel_width() && scene_content_h_ == target.pixel_height();
+    }
+
+    /// Reuses the previously captured `scene_bmp_` on a partial (dirty-rect) frame without re-rendering the scene underneath.
+    bool reuse_cached_scene(WindowTarget& target) noexcept {
+        if (!has_cached_scene(target) || !target.ready()) return false;
+        scene_ready_ = true;
+        const D2D1_SIZE_F sz = target.size();
+        const D2D1_RECT_F full = D2D1::RectF(0.0f, 0.0f, sz.width, sz.height);
+        target.dc()->DrawBitmap(scene_bmp_.get(), &full, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &full);
+        return true;
     }
 
     void end_frame() noexcept {
@@ -2940,6 +2965,8 @@ private:
     bool seeded_gdi_ = false;
     bool scene_active_ = false;
     bool scene_ready_ = false;
+    bool scene_has_content_ = false;
+    UINT scene_content_w_ = 0, scene_content_h_ = 0;
     bool sizemove_ = false;
     DesktopDuplicator* drag_dupl_ = nullptr; // set while this window holds a duplicator drag
 };

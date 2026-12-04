@@ -301,6 +301,29 @@ public:
         if (visible()) InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
+    /// Requests a partial repaint limited to the open context menu (when its layout/hit regions have not changed).
+    void invalidate_menu() {
+        if (!menu_open_) {
+            invalidate();
+            return;
+        }
+        pending_dirty_.push_back(menu_rect());
+        dirty_ = true;
+        if (visible()) InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    [[nodiscard]] static bool rect_contained(D2D1_RECT_F inner, D2D1_RECT_F outer) noexcept {
+        return inner.left >= outer.left - 0.5f && inner.top >= outer.top - 0.5f &&
+               inner.right <= outer.right + 0.5f && inner.bottom <= outer.bottom + 0.5f;
+    }
+
+    [[nodiscard]] bool can_reuse_menu_glass_scene(std::span<const D2D1_RECT_F> dirty) const noexcept {
+        if (!menu_open_ || preview_ >= 0 || drop_open_ || show_help() || tooltip_visible() || dirty.empty()) return false;
+        if (!glass_.has_cached_scene(target_)) return false;
+        const D2D1_RECT_F mr = menu_rect();
+        return std::ranges::all_of(dirty, [mr](const D2D1_RECT_F& r) noexcept { return rect_contained(r, mr); });
+    }
+
     /// Advances preview media, animations, and glass backdrop when another window's paced drag starves WM_TIMER/WM_PAINT.
     void pump_during_other_drag() {
         if (!visible() || in_sizemove_ || rendering_ || sh_.test_mode) return;
@@ -347,7 +370,7 @@ public:
         const float prev_pv_pan_x = pv_pan_x_;
         const float prev_pv_pan_y = pv_pan_y_;
         if (sh_.test_mode || dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.1f ||
-            pv_zoom_anim_active() || chip_anim_.active() || searching_ || loading_more_ || preview_loading() || glass_scene_needed()) {
+            pv_zoom_anim_active() || chip_anim_.active() || searching_ || loading_more_ || preview_loading()) {
             full_dirty_ = true;
         }
         if (glass_active() && !full_dirty_ &&
@@ -374,8 +397,10 @@ public:
 
         const bool anim = step_anim();
         if (scroll_ != prev_scroll || chip_anim_.value != prev_chip ||
-            pv_zoom_ != prev_pv_zoom || pv_pan_x_ != prev_pv_pan_x || pv_pan_y_ != prev_pv_pan_y ||
-            glass_scene_needed()) {
+            pv_zoom_ != prev_pv_zoom || pv_pan_x_ != prev_pv_pan_x || pv_pan_y_ != prev_pv_pan_y) {
+            full_dirty_ = true;
+        }
+        if (glass_scene_needed() && !full_dirty_ && !can_reuse_menu_glass_scene(dirty_dips_scratch_)) {
             full_dirty_ = true;
         }
 
@@ -405,10 +430,10 @@ public:
                 drew_full = true;
                 hits_.clear();
                 Canvas cv{target_, sh_.fonts, hits_, sh_.theme, clip};
-                draw(cv);
+                draw(cv, true);
             } else {
                 Canvas cv{target_, sh_.fonts, partial_hits_, sh_.theme, clip};
-                draw(cv);
+                draw(cv, false);
             }
         }, &did_pace);
         glass_.end_frame();
@@ -1700,7 +1725,7 @@ private:
         dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
     }
 
-    void draw(Canvas& cv) {
+    void draw(Canvas& cv, bool full_frame = true) {
         const D2D1_SIZE_F sz = target_.size();
         const D2D1_RECT_F pr = pill_bounds(sz);
         const bool custom_frame = custom_pill_frame();
@@ -1708,6 +1733,18 @@ private:
 
         const bool glass = glass_active();
         const bool need_scene = glass_scene_needed();
+        if (!full_frame && menu_open_ && preview_ < 0 && !drop_open_ && !show_help() && !tooltip_visible()) {
+            if (glass && need_scene && glass_.reuse_cached_scene(target_)) {
+                draw_menu(cv);
+                return;
+            }
+            if (!glass) {
+                if (const auto clip = cv.dirty_clip(); clip && rect_contained(*clip, inset(menu_rect(), 0.0f, cv.theme().card_radius))) {
+                    draw_menu(cv);
+                    return;
+                }
+            }
+        }
         const bool has_scene = need_scene && glass_.begin_scene(cv, target_);
         if (glass) {
             if (!glass_.draw_desktop_glass(sh_.desktop_dupl, cv, target_, sh_.gfx, hwnd_, pr,
@@ -2611,6 +2648,10 @@ private:
 
     void close_popups() noexcept {
         tooltip_.clear(hwnd_, TIMER_TOOLTIP);
+        if (menu_open_ && selecting_text_) {
+            selecting_text_ = false;
+            release_capture_if_owned();
+        }
         menu_open_ = false;
         drop_open_ = false;
         drop_from_button_ = false;
@@ -4434,8 +4475,13 @@ private:
                 release_capture_if_owned();
             } else {
                 Canvas cv{target_, sh_.fonts, hits_, sh_.theme};
-                field_.click(cv, p.x, true);
-                invalidate();
+                if (menu_open_) {
+                    menu_field_.click(cv, p.x, true);
+                    invalidate_menu();
+                } else {
+                    field_.click(cv, p.x, true);
+                    invalidate();
+                }
                 return;
             }
         }
@@ -4656,8 +4702,12 @@ private:
                 menu_field_.focused = true;
                 Canvas cv{target_, sh_.fonts, hits_, sh_.theme};
                 menu_field_.click(cv, p.x, shift);
+                if (dbl) menu_field_.select_word_at_caret();
+                selecting_text_ = !dbl;
+                SetCapture(hwnd_);
                 caret_reset();
-                break;
+                invalidate_menu();
+                return;
             }
             case IdDropItem: accept_dropdown(idx); return;
             case IdGrid:
@@ -5315,7 +5365,11 @@ private:
                         if (glass_active() && in_sizemove_) return 0;
                         field_.caret_on = !field_.caret_on;
                         menu_field_.caret_on = field_.caret_on;
-                        invalidate();
+                        if (menu_open_) {
+                            invalidate_menu();
+                        } else {
+                            invalidate();
+                        }
                         return 0;
                     case TIMER_DEBOUNCE:
                         if (!visible() || fading_out_) {
