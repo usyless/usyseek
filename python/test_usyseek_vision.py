@@ -155,6 +155,56 @@ class ChannelTripletTest(unittest.TestCase):
             v._channel_triplet((0.1, 0.2), (0.5, 0.5, 0.5))
 
 
+class GpuDtypeTest(unittest.TestCase):
+    @staticmethod
+    def _fake_torch(*, bf16_supported):
+        class _Cuda:
+            @staticmethod
+            def is_bf16_supported():
+                return bf16_supported
+
+        class _Torch:
+            float16 = "fp16_t"
+            bfloat16 = "bf16_t"
+            float32 = "fp32_t"
+            cuda = _Cuda()
+
+        return _Torch()
+
+    def test_auto_respects_prefer_bf16_and_support(self):
+        t_yes = self._fake_torch(bf16_supported=True)
+        t_no = self._fake_torch(bf16_supported=False)
+        self.assertEqual(v._resolve_gpu_dtype(t_yes, "auto", prefer_bf16=True), t_yes.bfloat16)
+        self.assertEqual(v._resolve_gpu_dtype(t_yes, "auto", prefer_bf16=False), t_yes.float16)
+        self.assertEqual(v._resolve_gpu_dtype(t_no, "auto", prefer_bf16=True), t_no.float16)
+        self.assertEqual(v._resolve_gpu_dtype(t_no, "", prefer_bf16=False), t_no.float16)
+
+    def test_explicit_overrides_and_aliases(self):
+        t = self._fake_torch(bf16_supported=True)
+        for alias in ("float16", "fp16", "FP16", "half"):
+            self.assertEqual(v._resolve_gpu_dtype(t, alias, prefer_bf16=True), t.float16)
+        for alias in ("bfloat16", "bf16", "BF16"):
+            self.assertEqual(v._resolve_gpu_dtype(t, alias, prefer_bf16=False), t.bfloat16)
+        for alias in ("float32", "fp32", "float"):
+            self.assertEqual(v._resolve_gpu_dtype(t, alias, prefer_bf16=True), t.float32)
+
+    def test_unsupported_bf16_and_unknown_dtype_raise(self):
+        t_no = self._fake_torch(bf16_supported=False)
+        with self.assertRaises(ValueError):
+            v._resolve_gpu_dtype(t_no, "bfloat16")
+        with self.assertRaises(ValueError):
+            v._resolve_gpu_dtype(t_no, "int8")
+
+    @unittest.skipUnless(torch is not None, "torch required")
+    def test_check_finite_rejects_nan_and_inf(self):
+        with mock.patch.object(v, "_torch", torch), mock.patch.object(v, "_mean", torch.zeros(1, dtype=torch.float16)):
+            v._check_finite(torch.tensor([1.0, -2.5, 0.0]))
+            with self.assertRaises(FloatingPointError):
+                v._check_finite(torch.tensor([1.0, float("nan")]))
+            with self.assertRaises(FloatingPointError):
+                v._check_finite(torch.tensor([1.0, float("inf")]))
+
+
 class _FakeCuda:
     def __init__(self, *, free=8 << 30, total=8 << 30, peak_per_item=32 << 20):
         self.free = free
@@ -604,6 +654,7 @@ class MistralBackendTest(unittest.TestCase):
             self.assertTrue(info["variable_size"])
             self.assertTrue(info["native_video"])
             self.assertEqual(info["dim"], 16)
+            self.assertEqual(info["dtype"], "float32")
             with mock.patch.object(v, "_size", 450), mock.patch.object(v, "_grid_unit", 28):
                 self.assertEqual(v._max_probe_size(), 476)
             with mock.patch.object(v, "_size", 448), mock.patch.object(v, "_grid_unit", 28):

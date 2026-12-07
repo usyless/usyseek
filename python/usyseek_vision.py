@@ -2,9 +2,10 @@
 
 Interface (a custom script set in settings must provide the same functions):
     load(cfg: dict) -> dict
-        cfg:  model_dir, model_name, device ("auto" | "cpu")
+        cfg:  model_dir, model_name, device ("auto" | "cpu"),
+              optional dtype ("auto" | "float16" | "bfloat16" | "float32")
         returns: size (int), resize_mode ("squash" | "shortest" | "longest" | "keep_ratio"),
-                 dim, device, backend, and optionally video_size (int), video_frames (int),
+                 dim, device, backend, dtype, and optionally video_size (int), video_frames (int),
                  grid_unit (int), variable_size (bool), native_video (bool)
     embed(batch: numpy.ndarray[uint8, N x H x W x 3]) -> numpy.ndarray[float32, N x dim]   (L2 normalised)
     embed_items(items: list[tuple[numpy.ndarray[uint8, T x H x W x 3], bool]]) -> numpy.ndarray[float32, M x dim]
@@ -165,10 +166,45 @@ def _channel_triplet(value, default):
     return vals
 
 
-def _gpu_dtype(torch, prefer_bf16=False):
-    if prefer_bf16 and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
+def _resolve_gpu_dtype(torch, requested="auto", *, prefer_bf16=False):
+    req = (requested or "auto").strip().lower()
+    bf16_ok = bool(hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported())
+    if req in ("auto", ""):
+        return torch.bfloat16 if (prefer_bf16 and bf16_ok) else torch.float16
+    if req in ("float16", "fp16", "half"):
+        return torch.float16
+    if req in ("bfloat16", "bf16"):
+        if not bf16_ok:
+            raise ValueError("bfloat16 is not supported by this GPU; choose Auto, Float16, or Float32")
         return torch.bfloat16
-    return torch.float16
+    if req in ("float32", "fp32", "float"):
+        return torch.float32
+    raise ValueError(f"unsupported gpu dtype: {requested!r}")
+
+
+def _dtype_name(torch, dtype):
+    if dtype == torch.float16:
+        return "float16"
+    if dtype == torch.bfloat16:
+        return "bfloat16"
+    if dtype == torch.float32:
+        return "float32"
+    return str(dtype).removeprefix("torch.")
+
+
+def _gpu_autocast(torch, dtype):
+    if dtype in (torch.float16, torch.bfloat16):
+        return torch.autocast("cuda", dtype=dtype)
+    return nullcontext()
+
+
+def _check_finite(feats):
+    if not bool(_torch.isfinite(feats).all().item()):
+        dtype_label = _dtype_name(_torch, _mean.dtype) if _mean is not None else "current dtype"
+        raise FloatingPointError(
+            f"non-finite embeddings detected under {dtype_label}; "
+            "switch GPU precision to Auto, BFloat16, or Float32 in Settings -> Python Environment"
+        )
 
 
 def _load_mistral(cfg, weights, want_gpu, mistral_cfg_dict):
@@ -187,8 +223,8 @@ def _load_mistral(cfg, weights, want_gpu, mistral_cfg_dict):
     mcfg = _infer_mistral_config(mistral_cfg_dict, weights)
     if want_gpu and torch.cuda.is_available():
         _device = "cuda"
-        dtype = _gpu_dtype(torch, prefer_bf16=True)
-        _autocast = torch.autocast("cuda", dtype=dtype)
+        dtype = _resolve_gpu_dtype(torch, cfg.get("dtype", "auto"), prefer_bf16=True)
+        _autocast = _gpu_autocast(torch, dtype)
     else:
         _device = "cpu"
         dtype = torch.float32
@@ -221,7 +257,9 @@ def _load_mistral(cfg, weights, want_gpu, mistral_cfg_dict):
 
     with torch.inference_mode(), _autocast:
         probe = torch.zeros((1, 3, _grid_unit, _grid_unit), device=_device, dtype=dtype)
-        _dim = int(engine.encode_images(probe).shape[-1])
+        probe_out = engine.encode_images(probe)
+        _check_finite(probe_out)
+        _dim = int(probe_out.shape[-1])
 
     if _device == "cuda":
         name = torch.cuda.get_device_name(0)
@@ -241,6 +279,7 @@ def _load_mistral(cfg, weights, want_gpu, mistral_cfg_dict):
         "dim": _dim,
         "device": name,
         "backend": backend,
+        "dtype": _dtype_name(torch, dtype),
         "fallback_cpu": bool(want_gpu and _device == "cpu"),
         "torch": torch.__version__,
     }
@@ -270,9 +309,11 @@ def load(cfg):
 
     if want_gpu and torch.cuda.is_available():
         _device = "cuda"
-        _autocast = torch.autocast("cuda")
+        dtype = _resolve_gpu_dtype(torch, cfg.get("dtype", "auto"), prefer_bf16=False)
+        _autocast = _gpu_autocast(torch, dtype)
     else:
         _device = "cpu"
+        dtype = torch.float32
         _autocast = nullcontext()
         torch.set_num_threads(max(1, (os.cpu_count() or 4) - 2))
 
@@ -293,7 +334,7 @@ def load(cfg):
             if k.startswith("visual."):
                 t = f.get_tensor(k)
                 if _device == "cuda" and t.is_floating_point():
-                    t = t.half()
+                    t = t.to(dtype)
                 state[k] = t
     if not state:
         raise RuntimeError(f"no visual.* weights found in {weights}")
@@ -318,7 +359,6 @@ def load(cfg):
     _size = int(size[0] if isinstance(size, (tuple, list)) else size)
     _video_size = _size
     _grid_unit = 1
-    dtype = torch.float16 if _device == "cuda" else torch.float32
     mean = _channel_triplet(pcfg.get("mean"), (0.5, 0.5, 0.5))
     std = _channel_triplet(pcfg.get("std"), (0.5, 0.5, 0.5))
     if any(s == 0.0 for s in std):
@@ -328,7 +368,9 @@ def load(cfg):
 
     with torch.inference_mode(), _autocast:
         probe = torch.zeros((1, 3, _size, _size), device=_device, dtype=dtype)
-        _dim = int(model.encode_image(probe).shape[-1])
+        probe_out = model.encode_image(probe)
+        _check_finite(probe_out)
+        _dim = int(probe_out.shape[-1])
 
     if _device == "cuda":
         name = torch.cuda.get_device_name(0)
@@ -348,6 +390,7 @@ def load(cfg):
         "dim": _dim,
         "device": name,
         "backend": backend,
+        "dtype": _dtype_name(torch, dtype),
         "fallback_cpu": bool(want_gpu and _device == "cpu"),
         "torch": torch.__version__,
     }
@@ -371,6 +414,7 @@ def _run(batch):
             else:
                 feats = _model.encode_image(x).float()
                 feats = torch.nn.functional.normalize(feats, dim=-1)
+        _check_finite(feats)
     return feats.cpu().numpy()
 
 
@@ -406,17 +450,21 @@ def _run_items(items):
         with _autocast:
             if img_tensors:
                 if _model_kind == "mistral_contrastive":
-                    img_embs = _model.encode_images(img_tensors).float().cpu().numpy()
+                    img_t = _model.encode_images(img_tensors).float()
                 else:
                     stacked = torch.stack(img_tensors, dim=0)
-                    img_embs = torch.nn.functional.normalize(_model.encode_image(stacked).float(), dim=-1).cpu().numpy()
+                    img_t = torch.nn.functional.normalize(_model.encode_image(stacked).float(), dim=-1)
+                _check_finite(img_t)
+                img_embs = img_t.cpu().numpy()
                 cursor = 0
                 for idx, count in img_slots:
                     out_chunks[idx] = img_embs[cursor : cursor + count]
                     cursor += count
 
             if vid_tensors:
-                vid_embs = _model.encode_videos(vid_tensors).float().cpu().numpy()
+                vid_t = _model.encode_videos(vid_tensors).float()
+                _check_finite(vid_t)
+                vid_embs = vid_t.cpu().numpy()
                 for pos, idx in enumerate(vid_slots):
                     out_chunks[idx] = vid_embs[pos : pos + 1]
 

@@ -67,6 +67,7 @@ struct Settings {
     std::string rocm_arch = "gfx1030";
     std::string cuda_version = "cu126";  // PyTorch CUDA wheel index, e.g. cu126 | cu130
     std::string torch_pip_args;          // optional custom pip install args for torch/torchvision
+    std::string gpu_dtype = "auto";      // auto | float16 | bfloat16 | float32
 
     // Updates
     bool auto_check_updates = true;

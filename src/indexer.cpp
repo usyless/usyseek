@@ -1110,6 +1110,7 @@ struct PyLoadCfg {
     std::string model_dir;
     std::string model_name;
     std::string device;
+    std::string dtype;
 };
 struct PyLoadReq {
     std::string cmd = "load";
@@ -1157,6 +1158,7 @@ struct PyLoadInfo {
     bool native_video = false;
     std::string device;
     std::string backend;
+    std::string dtype;
     bool fallback_cpu = false;
 };
 struct PyResp {
@@ -1315,7 +1317,14 @@ struct PyVision {
             }
         }
 
-        const PyResp r = call(PyLoadReq{.cfg = {.model_dir = settings.model_dir, .model_name = settings.model_name, .device = settings.device}});
+        const PyResp r = call(PyLoadReq{
+            .cfg = {
+                .model_dir = settings.model_dir,
+                .model_name = settings.model_name,
+                .device = settings.device,
+                .dtype = settings.gpu_dtype,
+            },
+        });
         size = r.info.size;
         video_size = r.info.video_size > 0 ? r.info.video_size : r.info.size;
         video_frames = r.info.video_frames > 0 ? r.info.video_frames : 8u;
@@ -1325,7 +1334,11 @@ struct PyVision {
         mode = media::parse_resize_mode(r.info.resize_mode);
         variable_size = r.info.variable_size || mode == media::ResizeMode::KeepRatio;
         native_video = r.info.native_video;
-        overwrite_to(device, r.info.device, L" · ", r.info.backend);
+        if (!r.info.dtype.empty()) {
+            overwrite_to(device, r.info.device, L" · ", r.info.backend, L" · ", r.info.dtype);
+        } else {
+            overwrite_to(device, r.info.device, L" · ", r.info.backend);
+        }
         if (r.info.fallback_cpu) {
             push_notification_to_disk(
                 "warning", "Compute", "GPU unavailable — indexing on CPU",

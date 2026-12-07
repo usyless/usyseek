@@ -419,6 +419,7 @@ private:
         IdPyVerField,
         IdDownloadNugetPy,
         IdBackendChip,
+        IdGpuDtypeChip,
         IdArchField,
         IdCudaPreset,
         IdCudaField,
@@ -2641,6 +2642,23 @@ private:
                 draw_button(cv, r, glyph::terminal, L"Open CMD in .venv", IdOpenTerminal);
             });
 
+            // GPU float precision override row
+            static constexpr std::array<const char*, 4> dtypes = {"auto", "float16", "bfloat16", "float32"};
+            static constexpr std::array<const wchar_t*, 4> dlabels = {L"Auto", L"Float16", L"BFloat16", L"Float32"};
+            Flow precision{8.0f, 8.0f};
+            flow_text(cv, precision, L"GPU precision:", Font::SmallSemi, cv.theme().on_surface_variant, rw, 30.0f);
+            for (size_t i = 0; i < dtypes.size(); ++i) {
+                const bool on = sh_.settings.gpu_dtype == dtypes[i] ||
+                    (i == 0 && sh_.settings.gpu_dtype.empty());
+                const wchar_t* dlabel = dlabels[i];
+                precision.add(button_width(cv, dlabel, false, i == 0 ? 64.0f : 82.0f), 30.0f, [&, i, on, dlabel](D2D1_RECT_F r) {
+                    draw_button(cv, r, 0, dlabel, IdGpuDtypeChip, static_cast<int>(i), on ? 1 : 0);
+                });
+            }
+            flow_text(cv, precision,
+                      L"Auto uses FP16 for CLIP/PE-Core and BF16 for Mistral. On RDNA2 (RX 6000), Float16 is faster.",
+                      Font::Caption, cv.theme().outline, rw, 30.0f);
+
             // Optional custom Torch pip args row
             Flow torch{8.0f, 8.0f};
             flow_text(cv, torch, L"Torch pip args:", Font::SmallSemi, cv.theme().on_surface_variant, rw, 30.0f);
@@ -2670,7 +2688,8 @@ private:
             const float box_y = y + 16.0f + hd.h + 10.0f;
             const float portable_y = box_y + box_h + 12.0f;
             const float backend_y = portable_y + portable.height(rw) + 8.0f;
-            const float torch_y = backend_y + backend.height(rw) + 8.0f;
+            const float precision_y = backend_y + backend.height(rw) + 8.0f;
+            const float torch_y = precision_y + precision.height(rw) + 8.0f;
             const float actions_y = torch_y + torch.height(rw) + 12.0f;
             const float log_y = actions_y + actions.height(rw) + 10.0f;
             const float h = (has_log ? log_y + log_h : log_y - 10.0f) + 16.0f - y;
@@ -2700,6 +2719,7 @@ private:
 
             portable.draw(lx, portable_y, rw);
             backend.draw(lx, backend_y, rw);
+            precision.draw(lx, precision_y, rw);
             torch.draw(lx, torch_y, rw);
             actions.draw(lx, actions_y, rw);
 
@@ -4382,6 +4402,12 @@ private:
             case IdBackendChip: {
                 static constexpr std::array<const char*, 4> b = {"rocm", "cuda", "cpu", "manual"};
                 sh_.settings.torch_backend = b[static_cast<size_t>(std::clamp(idx, 0, 3))];
+                sh_.save();
+                break;
+            }
+            case IdGpuDtypeChip: {
+                static constexpr std::array<const char*, 4> d = {"auto", "float16", "bfloat16", "float32"};
+                sh_.settings.gpu_dtype = d[static_cast<size_t>(std::clamp(idx, 0, 3))];
                 sh_.save();
                 break;
             }
