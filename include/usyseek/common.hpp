@@ -60,6 +60,9 @@ enum class Cmd : uint32_t {
     HotkeyStatus,            // query: the reply is a HotkeyState
     TestNotification,
     ShowUpdateBalloon,       // payload: UTF-8 version tag (e.g. "v0.3.0")
+    OpenSettings,            // payload: int32 tab (-1 = default)
+    OpenNotifications,
+    CloseUi,
 };
 
 /// Whether the launcher currently holds the global search shortcut.

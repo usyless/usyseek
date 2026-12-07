@@ -15,6 +15,10 @@ Guidelines for working in the `usyseek` repository (C++23 + Rust).
   - Only bump the Rust version when making changes to the Rust codebase (`rust/`).
   - Check published releases (GitHub tags) before bumping: do not bump if the current version has not yet been in a published release.
 
+## Command Line Arguments & Help
+
+- When adding a new feature where CLI exposure makes sense, update the command-line argument parsing and the `--help` / usage output to match.
+
 ## Static Analysis (`clang-tidy`)
 
 - After making C/C++ edits, verify that your changes do not introduce any `clang-tidy` warnings (rules are defined in `.clang-tidy`).

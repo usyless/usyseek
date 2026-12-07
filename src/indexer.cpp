@@ -1,6 +1,7 @@
 // usyseek-indexer.exe - on-demand scan + embedding.
 // Lives only for the duration of an index run; the launcher kills it outright on stop.
 
+#include <usyseek/cli.hpp>
 #include <usyseek/settings.hpp>
 #include <usyseek/notifications.hpp>
 #include <usyseek/status.hpp>
@@ -2160,19 +2161,33 @@ int run_indexer(Settings& settings) {
 } // namespace
 
 int wmain(int argc, wchar_t* const* argv) {
-    auto& rt = runtime();
-    bool export_only = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::wstring_view a{argv[i]};
-        if (a == L"--no-everything") {
-            rt.no_everything = true;
-        } else if (a == L"--export-text") {
-            export_only = true;
-        }
-    }
     SetConsoleOutputCP(CP_UTF8);
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (export_only) {
+
+    std::vector<std::wstring_view> cli_args;
+    if (argc > 1) {
+        cli_args.reserve(static_cast<size_t>(argc - 1));
+        for (int i = 1; i < argc; ++i) {
+            cli_args.emplace_back(argv[i]);
+        }
+    }
+    const IndexerCliOptions cli = parse_indexer_cli_args(cli_args);
+    if (cli.show_help) {
+        std::print("{}", to_utf8(format_indexer_cli_help(APP_VERSION)));
+        return 0;
+    }
+    if (cli.show_version) {
+        std::print("{}", to_utf8(format_indexer_cli_version(APP_VERSION)));
+        return 0;
+    }
+    if (!cli.error.empty()) {
+        std::print(stderr, "{}\nRun 'usyseek-indexer --help' for usage.\n", to_utf8(cli.error));
+        return 2;
+    }
+
+    auto& rt = runtime();
+    rt.no_everything = cli.no_everything;
+    if (cli.export_only) {
         return export_text_only(load_settings());
     }
     PROCESS_POWER_THROTTLING_STATE throttling{};

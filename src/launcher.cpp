@@ -2,6 +2,7 @@
 // Owns the tray icon and global hotkey, supervises the search UI and indexer processes.
 // Deliberately does nothing else so its working set stays tiny.
 
+#include <usyseek/cli.hpp>
 #include <usyseek/settings.hpp>
 #include <usyseek/notifications.hpp>
 #include <usyseek/status.hpp>
@@ -92,6 +93,9 @@ public:
     }
 
     void open_about() { open_settings(3); }
+    void open_settings_from_cli(int tab) { open_settings(tab); }
+    void open_notifications_from_cli() { open_notifications(); }
+    void toggle_search_from_cli() { toggle_search(); }
     void start_index_from_cli() { start_index(); }
 
     void shutdown() {
@@ -246,6 +250,15 @@ private:
                 show_balloon(APP_NAME, body, NIIF_INFO, BalloonTarget::About);
                 return TRUE;
             }
+            case Cmd::OpenSettings:
+                open_settings(payload(int32_t{-1}));
+                return TRUE;
+            case Cmd::OpenNotifications:
+                open_notifications();
+                return TRUE;
+            case Cmd::CloseUi:
+                close_ui(3000);
+                return TRUE;
             case Cmd::Quit:
                 DestroyWindow(hwnd_);
                 return TRUE;
@@ -894,24 +907,31 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         return run_apply_update(wait_pid, staging_root, target_dir, open_about);
     }
 
-    fs::path cleanup_dir;
-    bool open_about = false;
-    bool start_index = false;
-    if (argv) {
+    std::vector<std::wstring_view> cli_args;
+    if (argv && argc > 1) {
+        cli_args.reserve(static_cast<size_t>(argc - 1));
         for (int i = 1; i < argc; ++i) {
-            const std::wstring_view a{argv[i]};
-            if (a == L"--cleanup-update" && i + 1 < argc) {
-                cleanup_dir = fs::path{argv[++i]};
-            } else if (a == L"--open-about") {
-                open_about = true;
-            } else if (a == L"--index") {
-                start_index = true;
-            }
+            cli_args.emplace_back(argv[i]);
         }
-        LocalFree(static_cast<HLOCAL>(argv));
     }
-    if (!cleanup_dir.empty()) {
-        cleanup_update_artifacts(cleanup_dir, exe_dir());
+    const LauncherCliOptions cli = parse_launcher_cli_args(cli_args);
+    if (argv) LocalFree(static_cast<HLOCAL>(argv));
+
+    if (cli.show_help) {
+        (void)ulp::win::cli::write_output(format_launcher_cli_help(APP_VERSION), false, L"usyseek — Help");
+        return 0;
+    }
+    if (cli.show_version) {
+        (void)ulp::win::cli::write_output(format_launcher_cli_version(APP_VERSION), false, L"usyseek — Version");
+        return 0;
+    }
+    if (!cli.error.empty()) {
+        const std::wstring msg = ulp::str::concat_strings(cli.error, L"\nRun 'usyseek --help' for usage.\n");
+        (void)ulp::win::cli::write_output(msg, true, L"usyseek — Invalid Argument");
+        return 2;
+    }
+    if (!cli.cleanup_update_dir.empty()) {
+        cleanup_update_artifacts(fs::path{cli.cleanup_update_dir}, exe_dir());
     }
 
     NamedMutexLock single;
@@ -922,12 +942,38 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
             existing = FindWindowW(LAUNCHER_CLASS, nullptr);
         }
         if (existing) {
-            if (start_index) {
-                send_cmd(existing, Cmd::StartIndex);
-            } else {
-                PostMessageW(existing, msg_toggle_search(), 0, 0);
+            AllowSetForegroundWindow(ASFW_ANY);
+            switch (cli.action) {
+                case LauncherCliAction::None:
+                case LauncherCliAction::ToggleSearch:
+                    PostMessageW(existing, msg_toggle_search(), 0, 0);
+                    break;
+                case LauncherCliAction::OpenSettings: {
+                    const auto tab = static_cast<int32_t>(cli.settings_tab);
+                    send_cmd_value(existing, Cmd::OpenSettings, tab);
+                    break;
+                }
+                case LauncherCliAction::OpenNotifications:
+                    send_cmd(existing, Cmd::OpenNotifications);
+                    break;
+                case LauncherCliAction::StartIndex:
+                    send_cmd(existing, Cmd::StartIndex);
+                    break;
+                case LauncherCliAction::StopIndex:
+                    send_cmd(existing, Cmd::StopIndex);
+                    break;
+                case LauncherCliAction::CloseUi:
+                    send_cmd(existing, Cmd::CloseUi);
+                    break;
+                case LauncherCliAction::Quit:
+                    send_cmd(existing, Cmd::Quit);
+                    break;
             }
         }
+        return 0;
+    }
+
+    if (launcher_action_requires_existing_instance(cli.action)) {
         return 0;
     }
 
@@ -938,8 +984,25 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         MessageBoxW(nullptr, L"Could not initialize the background usyseek launcher window.", APP_NAME, MB_ICONERROR | MB_OK);
         return 1;
     }
-    if (open_about) launcher.open_about();
-    if (start_index) launcher.start_index_from_cli();
+    switch (cli.action) {
+        case LauncherCliAction::None:
+        case LauncherCliAction::StopIndex:
+        case LauncherCliAction::CloseUi:
+        case LauncherCliAction::Quit:
+            break;
+        case LauncherCliAction::ToggleSearch:
+            launcher.toggle_search_from_cli();
+            break;
+        case LauncherCliAction::OpenSettings:
+            launcher.open_settings_from_cli(cli.settings_tab);
+            break;
+        case LauncherCliAction::OpenNotifications:
+            launcher.open_notifications_from_cli();
+            break;
+        case LauncherCliAction::StartIndex:
+            launcher.start_index_from_cli();
+            break;
+    }
     const int code = launcher.run();
     launcher.shutdown();
     return code;

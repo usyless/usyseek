@@ -2,6 +2,7 @@
 // Runs ONNX Runtime on CPU for the text tower, reads the embedded Qdrant Edge database, and exits after
 // `ui_idle_timeout_s` of inactivity when hidden so idle memory drops back to zero.
 
+#include <usyseek/cli.hpp>
 #include <usyseek/ui/pill.hpp>
 #include <usyseek/ui/settings_window.hpp>
 #include <usyseek/ui/theme_editor_window.hpp>
@@ -157,34 +158,36 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    bool show_pill = true;
-    bool show_settings = false;
-    int settings_tab = 0;
-    bool show_notifications = false;
-    std::optional<fs::path> test_dir;
-    std::optional<std::string> theme_arg;
-    for (int i = 1; i < argc; ++i) {
-        const std::wstring_view a{argv[i]};
-        if (a == L"--settings") {
-            show_settings = true;
-            settings_tab = 0;
-            show_pill = false;
-        } else if (a == L"--settings-tab" && i + 1 < argc) {
-            show_settings = true;
-            settings_tab = std::clamp(_wtoi(argv[++i]), 0, 3);
-            show_pill = false;
-        } else if (a == L"--notifications") {
-            show_notifications = true;
-            show_pill = false;
-        } else if (a == L"--show") {
-            show_pill = true;
-        } else if (a == L"--theme" && i + 1 < argc) {
-            theme_arg = to_utf8(argv[++i]);
-        } else if (a == L"--test" && i + 1 < argc) {
-            test_dir = fs::path{argv[++i]};
+    std::vector<std::wstring_view> cli_args;
+    if (argv && argc > 1) {
+        cli_args.reserve(static_cast<size_t>(argc - 1));
+        for (int i = 1; i < argc; ++i) {
+            cli_args.emplace_back(argv[i]);
         }
     }
+    const UiCliOptions cli = parse_ui_cli_args(cli_args);
     if (argv) LocalFree(static_cast<HLOCAL>(argv));
+
+    if (cli.show_help) {
+        (void)ulp::win::cli::write_output(format_ui_cli_help(APP_VERSION), false, L"usyseek-ui — Help");
+        return 0;
+    }
+    if (cli.show_version) {
+        (void)ulp::win::cli::write_output(format_ui_cli_version(APP_VERSION), false, L"usyseek-ui — Version");
+        return 0;
+    }
+    if (!cli.error.empty()) {
+        const std::wstring msg = ulp::str::concat_strings(cli.error, L"\nRun 'usyseek-ui --help' for usage.\n");
+        (void)ulp::win::cli::write_output(msg, true, L"usyseek-ui — Invalid Argument");
+        return 2;
+    }
+
+    const bool show_pill = cli.show_pill;
+    const bool show_settings = cli.show_settings;
+    const int settings_tab = cli.settings_tab;
+    const bool show_notifications = cli.show_notifications;
+    const std::optional<fs::path> test_dir = cli.test_dir ? std::optional<fs::path>{fs::path{*cli.test_dir}} : std::nullopt;
+    std::optional<std::string> theme_arg = cli.theme_arg ? std::optional<std::string>{to_utf8(*cli.theme_arg)} : std::nullopt;
 
     // Only one UI process at a time (prevents two instances from racing on Qdrant Edge locks).
     NamedMutexLock single_ui;
