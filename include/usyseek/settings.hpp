@@ -47,7 +47,6 @@ struct Settings {
     bool index_images = true;
     bool index_videos = true;
     uint32_t min_file_kb = 16;
-    uint32_t video_frames = 0; // 0 = model default (8 for CLIP / PE-Core, 16 for Mistral)
     uint32_t stale_index_notify_days = DEFAULT_STALE_INDEX_NOTIFY_DAYS; // 0 = disabled
     uint32_t stale_index_repeat_days = DEFAULT_STALE_INDEX_REPEAT_DAYS; // 0 = notify once per stale cycle
 

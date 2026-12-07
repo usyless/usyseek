@@ -106,7 +106,7 @@ To avoid the massive idle resource consumption common to AI and Electron-based d
 - **Voidtools Everything Integration**: Near-instantaneous filesystem crawling across whole PC drives (`C:\`, `D:\`, etc.) or selected directories.
 - **Multi-Threaded Hardware Decoding**: Concurrent WIC image decoding (including native aspect-ratio `keep_ratio` resizing for variable-resolution models) and Media Foundation video frame sampling.
 - **Vector Images**: SVG and SVGZ files are rendered with resvg (on white) for both embedding and thumbnails.
-- **Model-Aware Video Understanding**: Automatically uses each model's recommended frame count (`video_frames = 0` defaults to 8 frames for PE-Core / CLIP, and 16 frames routed through Mistral's native 4-layer 3D-RoPE temporal video encoder for `Mistral-Multimodal-Embed-1B`).
+- **Model-Aware Video Understanding**: Automatically uses each model's recommended frame count (8 frames for PE-Core / CLIP, and 16 frames routed through Mistral's native 4-layer 3D-RoPE temporal video encoder for `Mistral-Multimodal-Embed-1B`).
 - **Auto-Benchmarked VRAM Batching**: Automatically probes worst-case input VRAM usage and benchmarks optimal batch sizes per model and GPU, re-benchmarking when you switch models or GPUs and backing off automatically on OOM.
 - **Robust Exclusion Rules**: Pre-configured system rules (`C:\Windows`, `$Recycle.Bin`, `Program Files`, `AppData`) plus custom glob/path exclusions.
 

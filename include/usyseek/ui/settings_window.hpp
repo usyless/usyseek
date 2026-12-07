@@ -366,7 +366,6 @@ private:
         IdToggleImages,
         IdToggleVideos,
         IdMinKbStep,
-        IdVideoFramesStep,
         IdStaleNotifyField,
         IdStaleRepeatField,
         IdAddExcludeFolder,

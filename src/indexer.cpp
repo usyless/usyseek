@@ -1991,7 +1991,7 @@ int run_indexer(const Settings& settings) {
 
     // --- Decode workers
     pr.phase(Phase::Embedding);
-    const uint32_t video_frames = settings.video_frames > 0 ? settings.video_frames : vision.video_frames;
+    const uint32_t video_frames = vision.video_frames;
     const uint32_t hw = std::max(2u, std::thread::hardware_concurrency());
     const uint32_t workers = settings.decode_threads ? settings.decode_threads : std::clamp(hw - 2, 2u, 16u);
     BoundedQueue<DecodedItem> queue{(static_cast<size_t>(batch) * 2) + workers};
