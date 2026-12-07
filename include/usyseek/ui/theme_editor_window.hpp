@@ -4,6 +4,7 @@
 #include "shared.hpp"
 #include "textfield.hpp"
 #include "widgets.hpp"
+#include "window_bounds.hpp"
 #include "window_lifecycle.hpp"
 
 #include <commdlg.h>
@@ -422,14 +423,18 @@ private:
             WINDOWPLACEMENT wp = *saved_placement_;
             wp.showCmd = SW_HIDE;
             SetWindowPlacement(hwnd_, &wp);
-        } else if (const UINT dpi = GetDpiForWindow(hwnd_); dpi != 0 && dpi != sys_dpi) {
-            SIZE sz = initial_size(dpi);
-            MONITORINFO mi{.cbSize = sizeof(mi)};
-            if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) {
-                sz.cx = std::min<LONG>(sz.cx, std::max<LONG>(1, mi.rcWork.right - mi.rcWork.left));
-                sz.cy = std::min<LONG>(sz.cy, std::max<LONG>(1, mi.rcWork.bottom - mi.rcWork.top));
+            ensure_window_on_screen(hwnd_);
+        } else {
+            if (const UINT dpi = GetDpiForWindow(hwnd_); dpi != 0 && dpi != sys_dpi) {
+                SIZE sz = initial_size(dpi);
+                MONITORINFO mi{.cbSize = sizeof(mi)};
+                if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) {
+                    sz.cx = std::min<LONG>(sz.cx, std::max<LONG>(1, mi.rcWork.right - mi.rcWork.left));
+                    sz.cy = std::min<LONG>(sz.cy, std::max<LONG>(1, mi.rcWork.bottom - mi.rcWork.top));
+                }
+                SetWindowPos(hwnd_, nullptr, 0, 0, sz.cx, sz.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            SetWindowPos(hwnd_, nullptr, 0, 0, sz.cx, sz.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            ensure_window_on_screen(hwnd_, 40.0f, 160.0f, 24.0f, true);
         }
 
         icons_.apply(hwnd_, inst_, 101);
@@ -452,10 +457,14 @@ private:
         apply_window_theme(hwnd_, sh_.theme, false, true);
         if (glass_active()) ensure_window_capture_affinity(hwnd_, true);
         if (!was_visible) {
+            ensure_window_on_screen(hwnd_);
             render(false, true);
             ShowWindow(hwnd_, saved_maximized_ ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
         } else if (IsIconic(hwnd_)) {
             ShowWindow(hwnd_, SW_RESTORE);
+            ensure_window_on_screen(hwnd_);
+        } else {
+            ensure_window_on_screen(hwnd_);
         }
         SetForegroundWindow(hwnd_);
         SetFocus(hwnd_);
@@ -2181,6 +2190,7 @@ private:
                 in_sizemove_ = false;
                 resize_pending_ = false;
                 glass_.set_sizemove(false, sh_.desktop_dupl, sh_.gfx);
+                ensure_window_on_screen(hwnd_);
                 if (sh_.gfx.adapter_stale(hwnd_)) recover();
                 full_dirty_ = true;
                 render();
@@ -2190,6 +2200,7 @@ private:
                 sh_.desktop_dupl.reset();
                 glass_.invalidate_backdrop();
                 if (visible()) {
+                    ensure_window_on_screen(hwnd_);
                     if (sh_.gfx.adapter_stale(hwnd_)) {
                         recover();
                     } else {

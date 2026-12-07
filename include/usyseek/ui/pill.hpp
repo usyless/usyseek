@@ -6,6 +6,7 @@
 #include "shared.hpp"
 #include "textfield.hpp"
 #include "video_player.hpp"
+#include "window_bounds.hpp"
 #include "window_lifecycle.hpp"
 
 #include <shellscalingapi.h>
@@ -111,6 +112,8 @@ public:
         if (!was_visible) {
             place();
             if (!visible()) fade_ = sh_.test_mode ? 1.0f : 0.0f;
+        } else {
+            ensure_on_screen();
         }
         fading_out_ = false;
         target_fade_ = 1.0f;
@@ -649,13 +652,36 @@ private:
         return std::clamp(raw, 0.0f, std::min(width(pr), height(pr)) * 0.5f);
     }
 
-    void place() noexcept {
-        if (fullscreen_) return;
+    bool ensure_on_screen() {
+        if (!hwnd_) return false;
+        if (fullscreen_) {
+            HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+            if (!mon) mon = MonitorFromPoint(POINT{.x = 0, .y = 0}, MONITOR_DEFAULTTOPRIMARY);
+            MONITORINFO mi{.cbSize = sizeof(mi)};
+            if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+            const RECT& m = mi.rcMonitor;
+            RECT cur{};
+            if (GetWindowRect(hwnd_, &cur) && EqualRect(&cur, &m)) return false;
+            set_pos_for_dpi(HWND_TOPMOST, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE, monitor_dpi(mon));
+            return true;
+        }
+        if (ensure_window_on_screen(hwnd_, HEADER_H + STATUS_H, 160.0f, 24.0f, false)) {
+            sync_shadow(false, true);
+            return true;
+        }
+        return false;
+    }
+
+    void place() {
+        if (fullscreen_) {
+            (void)ensure_on_screen();
+            return;
+        }
         POINT cur;
         GetCursorPos(&cur);
         HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
         const POINT saved{.x = sh_.settings.pill_x, .y = sh_.settings.pill_y};
-        bool use_saved = sh_.settings.pill_x != INT32_MIN;
+        bool use_saved = sh_.settings.pill_x != INT32_MIN && sh_.settings.pill_y != INT32_MIN;
         const auto content_size_on = [&](HMONITOR m) noexcept {
             const float s = static_cast<float>(monitor_dpi(m)) / 96.0f;
             return SIZE{.cx = static_cast<LONG>((sh_.settings.pill_w > 0 ? static_cast<float>(sh_.settings.pill_w) : DEFAULT_W) * s),
@@ -5243,6 +5269,7 @@ private:
                 in_sizemove_ = false;
                 resize_pending_ = false;
                 glass_.set_sizemove(false, sh_.desktop_dupl, sh_.gfx); // unconditional: always balance the freeze
+                if (!fullscreen_) (void)ensure_on_screen();
                 save_rect();
                 if (sh_.gfx.adapter_stale(hwnd_)) recover();
                 if (glass_active()) (void)sh_.poll_indexer();
@@ -5254,6 +5281,7 @@ private:
                 sh_.desktop_dupl.reset();
                 glass_.invalidate_backdrop();
                 if (visible()) {
+                    (void)ensure_on_screen();
                     if (sh_.gfx.adapter_stale(hwnd_)) {
                         recover();
                     } else {
