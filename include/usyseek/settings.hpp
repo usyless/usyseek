@@ -32,6 +32,7 @@ struct Settings {
     std::string thumb_dblclick = "open"; // open | preview
     bool preview_wheel_zoom = false; // false: scroll switches previews, Ctrl+scroll zooms; true: swapped
     std::string theme = "system"; // system | accent | dark | light | nord | mocha | oled | liquid-glass | liquid-glass-rounder | custom:<name>
+    bool hardware_acceleration = true;
     double grid_zoom = 1.0; // >= 1.0
     double video_volume = 1.0;
     bool video_muted = false;

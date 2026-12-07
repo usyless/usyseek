@@ -233,6 +233,7 @@ struct ThemeEntry {
     std::wstring name_w;
     bool custom = false;
     bool is_example = false;
+    bool is_liquid_glass = false;
     fs::path path;
     std::optional<ThemeSpec> spec;
     D2D1_COLOR_F swatch{};
@@ -421,7 +422,8 @@ public:
         for (const std::string_view id : builtin_ids) {
             Theme t = resolve_builtin_theme(id);
             std::wstring nw = to_wide(t.name);
-            entries_.emplace_back(std::move(t.id), std::move(t.name), std::move(nw), false, false, fs::path{}, std::nullopt, t.primary);
+            const bool is_glass = t.is_liquid_glass;
+            entries_.emplace_back(std::move(t.id), std::move(t.name), std::move(nw), false, false, is_glass, fs::path{}, std::nullopt, t.primary);
         }
 
         ensure_themes_dir();
@@ -455,7 +457,7 @@ public:
             std::wstring disp_w = to_wide(disp);
             const bool is_ex = _wcsicmp(p.filename().c_str(), EXAMPLE_THEME_FILENAME) == 0;
             const Theme preview = apply_theme_spec(spec, id, disp);
-            entries_.emplace_back(std::move(id), std::move(disp), std::move(disp_w), true, is_ex, p, std::move(spec), preview.primary);
+            entries_.emplace_back(std::move(id), std::move(disp), std::move(disp_w), true, is_ex, preview.is_liquid_glass, p, std::move(spec), preview.primary);
         }
     }
 

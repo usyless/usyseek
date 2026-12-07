@@ -222,7 +222,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
             sh.clear_notification_key("Updates", "app-update");
         }
     }
-    if (!sh.gfx.init()) {
+    if (!sh.gfx.init(sh.settings.hardware_acceleration)) {
         MessageBoxW(nullptr, L"Failed to initialize Direct3D / Direct2D graphics.", APP_NAME, MB_ICONERROR | MB_OK);
         return 1;
     }
@@ -265,7 +265,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         sh.notify("warning", "Settings", "Corrupted settings.json reset to defaults",
                   "settings.json could not be parsed cleanly. Default settings are in use until saved.", "settings-corrupt");
     }
-    if (sh.gfx.is_warp()) {
+    if (sh.gfx.is_warp() && sh.settings.hardware_acceleration) {
         sh.notify("warning", "Graphics", "Hardware GPU rendering unavailable",
                   "Direct3D fell back to WARP software rendering; animations and video playback may be slower.", "warp-fallback");
     }

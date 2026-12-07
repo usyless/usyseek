@@ -244,9 +244,11 @@ public:
         const float prev_hk = sw_hotkey_.value;
         const float prev_st = sw_startup_.value;
         const float prev_hf = sw_hide_focus_.value;
+        const float prev_hw = sw_hw_accel_.value;
         const float prev_au = sw_auto_update_.value;
         if (sh_.test_mode || dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.1f ||
-            tab_anim_.active() || sw_hotkey_.active() || sw_startup_.active() || sw_hide_focus_.active() || sw_auto_update_.active()) {
+            tab_anim_.active() || sw_hotkey_.active() || sw_startup_.active() || sw_hide_focus_.active() ||
+            sw_hw_accel_.active() || sw_auto_update_.active()) {
             full_dirty_ = true;
         }
         if (glass_active() && !full_dirty_ &&
@@ -267,7 +269,8 @@ public:
 
         const bool anim = step_anim();
         if (scroll_ != prev_scroll || tab_anim_.value != prev_tab ||
-            sw_hotkey_.value != prev_hk || sw_startup_.value != prev_st || sw_hide_focus_.value != prev_hf || sw_auto_update_.value != prev_au) {
+            sw_hotkey_.value != prev_hk || sw_startup_.value != prev_st || sw_hide_focus_.value != prev_hf ||
+            sw_hw_accel_.value != prev_hw || sw_auto_update_.value != prev_au) {
             full_dirty_ = true;
         }
 
@@ -368,11 +371,13 @@ private:
         IdResetHotkey,
         IdToggleStartup,
         IdToggleHideFocus,
+        IdToggleHwAccel,
         IdIdleStep,
         IdThumbFit,
         IdThumbDblClick,
         IdPreviewWheelZoom,
         IdThemeChip,
+        IdThemeChipDisabled,
         IdNewTheme,
         IdDuplicateTheme,
         IdEditTheme,
@@ -624,11 +629,13 @@ private:
         cv.hit(r, id);
     }
 
-    void draw_theme_chip(Canvas& cv, D2D1_RECT_F r, const ThemeEntry& te, bool selected, int idx) {
-        const float ha = hover_alpha(IdThemeChip, idx);
-        const D2D1_COLOR_F fg = selected ? cv.theme().on_primary_container : cv.theme().on_surface;
+    void draw_theme_chip(Canvas& cv, D2D1_RECT_F r, const ThemeEntry& te, bool selected, int idx, bool disabled = false) {
+        const float ha = disabled ? 0.0f : hover_alpha(IdThemeChip, idx);
+        const D2D1_COLOR_F fg = disabled
+            ? with_alpha(cv.theme().on_surface_variant, 0.50f)
+            : (selected ? cv.theme().on_primary_container : cv.theme().on_surface);
         const float rad = std::min(cv.theme().button_radius, height(r) * 0.5f);
-        if (is_liquid_glass(cv.theme())) {
+        if (is_liquid_glass(cv.theme()) && !disabled) {
             const bool dark = cv.theme().dark_mode;
             const D2D1_COLOR_F bg = selected
                 ? with_alpha(cv.theme().primary, dark ? lerp(0.26f, 0.38f, ha) : lerp(0.22f, 0.32f, ha))
@@ -644,18 +651,22 @@ private:
                 if (selected) cv.stroke_round(r, rad, cv.theme().primary, 1.5f);
             }
         } else {
-            const D2D1_COLOR_F bg = selected
-                ? lerp_color(with_alpha(cv.theme().primary_container, 0.55f), with_alpha(cv.theme().primary_container, 0.78f), ha)
-                : lerp_color(cv.theme().surface_high, cv.theme().surface_highest, ha);
-            const D2D1_COLOR_F border = selected ? cv.theme().primary : cv.theme().outline_variant;
+            const D2D1_COLOR_F bg = disabled
+                ? with_alpha(cv.theme().surface_high, 0.45f)
+                : (selected
+                       ? lerp_color(with_alpha(cv.theme().primary_container, 0.55f), with_alpha(cv.theme().primary_container, 0.78f), ha)
+                       : lerp_color(cv.theme().surface_high, cv.theme().surface_highest, ha));
+            const D2D1_COLOR_F border = disabled
+                ? with_alpha(cv.theme().outline_variant, 0.45f)
+                : (selected ? cv.theme().primary : cv.theme().outline_variant);
             cv.fill_round(r, rad, bg);
             cv.stroke_round(r, rad, border, selected ? 1.5f : 1.0f);
         }
         const D2D1_POINT_2F dot{.x = r.left + 15.0f, .y = (r.top + r.bottom) * 0.5f};
-        cv.fill_circle(dot, 5.0f, te.swatch);
-        cv.stroke_circle(dot, 5.0f, with_alpha(cv.theme().on_surface, 0.25f), 1.0f);
+        cv.fill_circle(dot, 5.0f, disabled ? with_alpha(te.swatch, 0.45f) : te.swatch);
+        cv.stroke_circle(dot, 5.0f, with_alpha(cv.theme().on_surface, disabled ? 0.14f : 0.25f), 1.0f);
         cv.text(te.name_w, rect(r.left + 26.0f, r.top, width(r) - 34.0f, height(r)), Font::SmallSemi, fg);
-        cv.hit(r, IdThemeChip, idx);
+        cv.hit(r, disabled ? IdThemeChipDisabled : IdThemeChip, idx);
     }
 
     static float card_begin(Canvas& cv, float x, float y, float w, float h) {
@@ -793,6 +804,8 @@ private:
             case IdDismissNotif: return L"Dismiss notification";
             case IdOpenUpdateAbout: return L"Open About to download and install this update";
             case IdStartStaleIndex: return L"Click to start indexing and dismiss";
+            case IdToggleHwAccel: return L"Use GPU hardware acceleration for UI rendering (required for Liquid Glass)";
+            case IdThemeChipDisabled: return L"Liquid Glass requires hardware acceleration (GPU rendering)";
             default: return nullptr;
         }
     }
@@ -1825,15 +1838,29 @@ private:
             const auto& entries = sh_.themes.entries();
             const std::string& active_id = sh_.theme.id;
             const ThemeEntry* active_entry = sh_.themes.find(active_id);
+            const bool glass_ok = sh_.liquid_glass_allowed();
             Flow chips{8.0f, 8.0f};
             for (size_t i = 0; i < entries.size(); ++i) {
                 const ThemeEntry& te = entries[i];
                 const float chip_w = cv.measure(te.name_w, Font::SmallSemi) + 38.0f;
-                const bool on = te.id == active_id;
-                chips.add(chip_w, 32.0f, [&, i, on](D2D1_RECT_F r) {
-                    draw_theme_chip(cv, r, entries[i], on, static_cast<int>(i));
+                const bool disabled = te.is_liquid_glass && !glass_ok;
+                const bool on = !disabled && te.id == active_id;
+                chips.add(chip_w, 32.0f, [&, i, on, disabled](D2D1_RECT_F r) {
+                    draw_theme_chip(cv, r, entries[i], on, static_cast<int>(i), disabled);
                 });
             }
+
+            Flow hw_row{12.0f, 0.0f};
+            flow_text(cv, hw_row, L"Hardware acceleration (GPU rendering)", Font::Body, cv.theme().on_surface, rw - 56.0f, 32.0f);
+            hw_row.add(44.0f, 32.0f, [&](D2D1_RECT_F r) {
+                draw_switch(cv, r.right, (r.top + r.bottom) * 0.5f, sh_.settings.hardware_acceleration, IdToggleHwAccel);
+            });
+            const std::wstring_view glass_note = !sh_.settings.hardware_acceleration
+                ? std::wstring_view{L"Liquid Glass themes require hardware acceleration and are disabled while it is off."}
+                : (!glass_ok
+                       ? std::wstring_view{L"Hardware GPU rendering is unavailable (using WARP software fallback) — Liquid Glass is disabled."}
+                       : std::wstring_view{});
+            const float glass_note_h = glass_note.empty() ? 0.0f : text_height(cv, glass_note, Font::Caption, rw, 16.0f);
 
             Flow theme_actions{8.0f, 8.0f};
             const float new_w = button_width(cv, L"New Theme", true, 118.0f);
@@ -1875,13 +1902,22 @@ private:
             const float chips_y = y + 16.0f + hd.h + 12.0f;
             const float actions_y = chips_y + chips.height(rw) + 10.0f;
             const float dir_y = actions_y + theme_actions.height(rw) + 12.0f;
-            const float h = dir_y + dir_row.height(rw) + 16.0f - y;
+            const float hw_line_y = dir_y + dir_row.height(rw) + 12.0f;
+            const float hw_y = hw_line_y + 10.0f;
+            const float hw_h = hw_row.height(rw);
+            const float glass_note_y = hw_y + hw_h + 4.0f;
+            const float h = (glass_note_h > 0.0f ? glass_note_y + glass_note_h : hw_y + hw_h) + 16.0f - y;
             const float next_y = card_begin(cv, x, y, w, h);
 
             draw_header(cv, lx, y, rw, hd);
             chips.draw(lx, chips_y, rw);
             theme_actions.draw(lx, actions_y, rw);
             dir_row.draw(lx, dir_y, rw);
+            cv.hline(lx, lx + rw, hw_line_y, with_alpha(cv.theme().outline_variant, 0.5f));
+            hw_row.draw(lx, hw_y, rw);
+            if (glass_note_h > 0.0f) {
+                cv.text_wrap(glass_note, rect(lx, glass_note_y, rw, glass_note_h), Font::Caption, cv.theme().on_surface_variant);
+            }
             y = next_y;
         }
 
@@ -3148,6 +3184,7 @@ private:
         if (sw_hotkey_.step(dt)) moving = true;
         if (sw_startup_.step(dt)) moving = true;
         if (sw_hide_focus_.step(dt)) moving = true;
+        if (sw_hw_accel_.step(dt)) moving = true;
         if (sw_auto_update_.step(dt)) moving = true;
         if (hover_.step(dt)) moving = true;
         if (tooltip_.step(dt)) moving = true;
@@ -3158,6 +3195,7 @@ private:
         sw_hotkey_.set(sh_.settings.hotkey_enabled ? 1.0f : 0.0f, animate);
         sw_startup_.set(startup_enabled_ ? 1.0f : 0.0f, animate);
         sw_hide_focus_.set(sh_.settings.hide_on_focus_loss ? 1.0f : 0.0f, animate);
+        sw_hw_accel_.set(sh_.settings.hardware_acceleration ? 1.0f : 0.0f, animate);
         sw_auto_update_.set(sh_.settings.auto_check_updates ? 1.0f : 0.0f, animate);
     }
 
@@ -3173,6 +3211,7 @@ private:
         sw_hotkey_.snap(sw_hotkey_.target);
         sw_startup_.snap(sw_startup_.target);
         sw_hide_focus_.snap(sw_hide_focus_.target);
+        sw_hw_accel_.snap(sw_hw_accel_.target);
         sw_auto_update_.snap(sw_auto_update_.target);
     }
 
@@ -3181,6 +3220,7 @@ private:
             case IdToggleHotkey: return std::clamp(sw_hotkey_.value, 0.0f, 1.0f);
             case IdToggleStartup: return std::clamp(sw_startup_.value, 0.0f, 1.0f);
             case IdToggleHideFocus: return std::clamp(sw_hide_focus_.value, 0.0f, 1.0f);
+            case IdToggleHwAccel: return std::clamp(sw_hw_accel_.value, 0.0f, 1.0f);
             case IdToggleAutoUpdate: return std::clamp(sw_auto_update_.value, 0.0f, 1.0f);
             default: return fallback_on ? 1.0f : 0.0f;
         }
@@ -3776,6 +3816,20 @@ private:
                 sh_.save();
                 update_switch_anims();
                 break;
+            case IdToggleHwAccel:
+                sh_.settings.hardware_acceleration = !sh_.settings.hardware_acceleration;
+                sh_.save();
+                (void)sh_.gfx.set_hardware_acceleration(sh_.settings.hardware_acceleration, hwnd_);
+                if (sh_.gfx.is_warp() && sh_.settings.hardware_acceleration) {
+                    sh_.notify("warning", "Graphics", "Hardware GPU rendering unavailable",
+                               "Direct3D fell back to WARP software rendering; animations and video playback may be slower.", "warp-fallback");
+                } else {
+                    sh_.clear_notification_key("Graphics", "warp-fallback");
+                }
+                sh_.refresh_theme(false, false);
+                update_switch_anims();
+                if (sh_.redraw_all) sh_.redraw_all();
+                break;
             case IdToggleAutoUpdate:
                 sh_.settings.auto_check_updates = !sh_.settings.auto_check_updates;
                 sh_.save();
@@ -3815,6 +3869,7 @@ private:
             case IdThemeChip: {
                 const auto& entries = sh_.themes.entries();
                 if (idx >= 0 && static_cast<size_t>(idx) < entries.size()) {
+                    if (entries[static_cast<size_t>(idx)].is_liquid_glass && !sh_.liquid_glass_allowed()) break;
                     sh_.theme_spec_override.reset();
                     sh_.theme_override.reset();
                     sh_.settings.theme = entries[static_cast<size_t>(idx)].id;
@@ -4684,6 +4739,7 @@ private:
     AnimFloat sw_startup_;
     bool startup_enabled_ = false;
     AnimFloat sw_hide_focus_;
+    AnimFloat sw_hw_accel_;
     AnimFloat sw_auto_update_;
     int raw_hover_id_ = IdNone;
     int raw_hover_index_ = 0;

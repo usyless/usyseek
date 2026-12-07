@@ -271,6 +271,10 @@ struct Shared {
     bool polled_once_ = false;
     uint64_t test_next_notif_id_ = 1;
 
+    [[nodiscard]] bool liquid_glass_allowed() const noexcept {
+        return settings.hardware_acceleration && (!gfx.ready() || !gfx.is_warp());
+    }
+
     void refresh_theme(bool reload_catalog = false, bool report_errors = false) {
         if (reload_catalog || themes.entries().empty()) {
             std::vector<std::string> errors;
@@ -294,6 +298,21 @@ struct Shared {
         } else {
             const std::string& wanted = theme_override ? *theme_override : settings.theme;
             theme = themes.resolve(wanted);
+        }
+        if (theme.is_liquid_glass && !liquid_glass_allowed()) {
+            if (theme.id == "liquid-glass" || theme.id == "liquid-glass-rounder") {
+                theme = theme_system();
+            } else {
+                const Theme base = theme.dark_mode ? theme_dark() : theme_light();
+                theme.is_liquid_glass = false;
+                theme.pill_backdrop = base.pill_backdrop;
+                theme.settings_backdrop = base.settings_backdrop;
+                theme.pill_bg_alpha = base.pill_bg_alpha;
+                theme.pill_custom_bg_alpha = base.pill_custom_bg_alpha;
+                theme.settings_bg_alpha = base.settings_bg_alpha;
+                theme.card_alpha = base.card_alpha;
+                theme.pill_border = base.pill_border;
+            }
         }
         if (theme_changed) {
             theme_changed();
