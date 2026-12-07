@@ -488,6 +488,172 @@ class WorkerProtocolTest(unittest.TestCase):
         self.assertIn("open failed", res[2]["error"])
         self.assertTrue(res[3]["ok"])
 
+    def test_embed_items_variable_size_and_video_protocol(self):
+        script = (
+            "import numpy as np\n"
+            "def load(cfg):\n"
+            "    return {'size': 8, 'video_size': 4, 'grid_unit': 2, 'variable_size': True, 'native_video': True, 'dim': 4}\n"
+            "def embed_items(items):\n"
+            "    rows = []\n"
+            "    for arr, is_vid in items:\n"
+            "        rows.append(np.array([arr.shape[0], arr.shape[1], arr.shape[2], 1.0 if is_vid else 0.0], dtype=np.float32))\n"
+            "    return np.stack(rows, axis=0)\n"
+        )
+        mmaps = []
+
+        def make_mmap(_fd, length, **_kwargs):
+            m = _FakeMmap(length)
+            mmaps.append(m)
+            return m
+
+        # Item 0: 1 frame of 4x6 (72 bytes), Item 1: 3-frame video of 4x4 (144 bytes) -> 216 bytes in, 2*4*4=32 bytes out
+        res = self._run_with_script(
+            script,
+            [
+                {"cmd": "load", "cfg": {}},
+                {
+                    "cmd": "embed",
+                    "shm": "s1",
+                    "shm_bytes": 256,
+                    "items": [
+                        {"frames": 1, "width": 6, "height": 4, "video": False},
+                        {"frames": 3, "width": 4, "height": 4, "video": True},
+                    ],
+                },
+                {"cmd": "quit"},
+            ],
+            mmap_factory=make_mmap,
+        )
+        self.assertEqual(res, [{"ok": True, "info": {"size": 8, "video_size": 4, "grid_unit": 2, "variable_size": True, "native_video": True, "dim": 4}}, {"ok": True, "hint": 0}])
+        out = np.frombuffer(mmaps[0]._buf, dtype=np.float32, count=8).reshape(2, 4)
+        self.assertEqual(out[0].tolist(), [1.0, 4.0, 6.0, 0.0])
+        self.assertEqual(out[1].tolist(), [3.0, 4.0, 4.0, 1.0])
+
+
+@unittest.skipUnless(np is not None and torch is not None, "numpy and torch required")
+class MistralBackendTest(unittest.TestCase):
+    def _make_tiny_mistral(self, td):
+        from safetensors.torch import save_file
+        import mistral_contrastive as mc
+
+        cfg = {
+            "model_type": "mistral_contrastive",
+            "eos_token_id": 2,
+            "ln_pre": True,
+            "num_channels": 3,
+            "patch_size": 2,
+            "projection_dim": 16,
+            "spatial_merge_size": 2,
+            "temporal_mlp_ratio": 2.0,
+            "temporal_num_attention_heads": 2,
+            "temporal_num_hidden_layers": 1,
+            "temporal_rope_theta": 10000.0,
+            "text_dim": 64,
+            "text_head_dim": 32,
+            "text_intermediate_size": 128,
+            "text_norm_eps": 1e-5,
+            "text_num_attention_heads": 2,
+            "text_num_hidden_layers": 2,
+            "text_rope_theta": 1000000.0,
+            "text_vocab_size": 64,
+            "vision_dim": 32,
+            "vision_head_dim": 16,
+            "vision_intermediate_size": 64,
+            "vision_norm_eps": 1e-5,
+            "vision_num_attention_heads": 2,
+            "vision_num_hidden_layers": 2,
+            "vision_rope_theta": 10000.0,
+        }
+        mcfg = mc.MistralContrastiveConfig.from_dict(cfg)
+        torch.manual_seed(42)
+        vis = mc.MistralVisionEngine(mcfg).eval()
+        txt = mc.MistralContrastiveTextModel(mcfg).eval()
+        sd = {}
+        for k, t in vis.state_dict().items():
+            sd[k] = t.to(torch.bfloat16)
+        for k, t in txt.state_dict().items():
+            sd[f"text_model.{k}"] = t.to(torch.bfloat16)
+
+        root = Path(td)
+        (root / "tiny-mistral-config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        save_file(sd, str(root / "tiny-mistral.safetensors"))
+        return mcfg, txt
+
+    def test_real_rope_matches_complex_reference(self):
+        import mistral_contrastive as mc
+
+        torch.manual_seed(0)
+        x = torch.randn(2, 6, 4, 16)
+        cos, sin = mc.precompute_rope_1d(16, 6, 10000.0, x.device)
+        real_out = mc.apply_rotary_emb(x, cos, sin)
+
+        freqs = 1.0 / (10000.0 ** (torch.arange(0, 16, 2, dtype=torch.float32) / 16))
+        angles = torch.outer(torch.arange(6, dtype=torch.float32), freqs)
+        freqs_cis = torch.polar(torch.ones_like(angles), angles).view(1, 6, 1, 8)
+        x_c = torch.view_as_complex(x.float().reshape(2, 6, 4, 8, 2))
+        complex_out = torch.view_as_real(x_c * freqs_cis).flatten(3).type_as(x)
+        self.assertTrue(torch.allclose(real_out, complex_out, atol=1e-6))
+
+    def test_load_variable_size_images_and_native_video(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._make_tiny_mistral(td)
+            info = v.load({"model_dir": td, "model_name": "tiny-mistral", "device": "cpu"})
+            self.assertEqual(info["resize_mode"], "keep_ratio")
+            self.assertEqual(info["grid_unit"], 4)
+            self.assertEqual(info["video_frames"], 16)
+            self.assertTrue(info["variable_size"])
+            self.assertTrue(info["native_video"])
+            self.assertEqual(info["dim"], 16)
+            with mock.patch.object(v, "_size", 450), mock.patch.object(v, "_grid_unit", 28):
+                self.assertEqual(v._max_probe_size(), 476)
+            with mock.patch.object(v, "_size", 448), mock.patch.object(v, "_grid_unit", 28):
+                self.assertEqual(v._max_probe_size(), 448)
+
+            rng = np.random.default_rng(7)
+            img_wide = rng.integers(0, 255, size=(1, 4, 8, 3), dtype=np.uint8)
+            img_tall = rng.integers(0, 255, size=(1, 8, 4, 3), dtype=np.uint8)
+            img_wide2 = rng.integers(0, 255, size=(1, 4, 8, 3), dtype=np.uint8)
+            vid_clip = rng.integers(0, 255, size=(3, 4, 8, 3), dtype=np.uint8)
+
+            out = v.embed_items([(img_wide, False), (vid_clip, True), (img_tall, False), (img_wide2, False)])
+            self.assertEqual(out.shape, (4, 16))
+            norms = np.linalg.norm(out, axis=-1)
+            np.testing.assert_allclose(norms, np.ones(4), atol=1e-4)
+
+    def test_export_text_quantizes_and_writes_metadata(self):
+        try:
+            import onnx
+        except ImportError:
+            self.skipTest("onnx required")
+
+        with tempfile.TemporaryDirectory() as td:
+            _, ref_txt = self._make_tiny_mistral(td)
+            onnx_path = Path(v.export_text(td, "tiny-mistral"))
+            self.assertTrue(onnx_path.is_file())
+            meta_path = Path(td) / "tiny-mistral-text.json"
+            self.assertTrue(meta_path.is_file())
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta, {"lowercase": False, "dynamic_seq": True, "max_length": 512})
+
+            model = onnx.load(str(onnx_path), load_external_data=True)
+            onnx.checker.check_model(model)
+            ops = {n.op_type for n in model.graph.node}
+            self.assertIn("MatMulNBits", ops)
+
+            # Verify dynamic sequence lengths and numerical fidelity if onnxruntime is installed.
+            try:
+                import onnxruntime as ort
+            except ImportError:
+                return
+            sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            for seq in ([1, 5, 9, 2], [1, 7, 11, 13, 17, 19, 23, 29, 31, 2]):
+                ids = np.array([seq], dtype=np.int64)
+                ort_out = sess.run(None, {"input_ids": ids})[0]
+                with torch.no_grad():
+                    pt_out = ref_txt(torch.tensor(ids, dtype=torch.long)).numpy()
+                cos = float(np.sum(ort_out * pt_out))
+                self.assertGreater(cos, 0.99, f"cosine similarity too low ({cos}) for seq len {len(seq)}")
+
 
 if __name__ == "__main__":
     unittest.main()

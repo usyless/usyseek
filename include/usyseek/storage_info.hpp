@@ -81,19 +81,23 @@ namespace detail {
     std::error_code ec;
     if (model_dir.empty() || !fs::exists(model_dir, ec)) return out;
 
-    enum class Kind : uint8_t { Weights, Tokenizer, Onnx, Partial };
+    enum class Kind : uint8_t { Weights, Tokenizer, Onnx, Meta, Partial };
     struct SuffixRule {
         std::string_view suffix;
         Kind kind;
     };
-    static constexpr std::array<SuffixRule, 7> rules = {{
+    static constexpr std::array<SuffixRule, 11> rules = {{
         {.suffix = ".safetensors.part", .kind = Kind::Partial},
         {.suffix = ".safetensors", .kind = Kind::Weights},
         {.suffix = "-tokenizer.json.part", .kind = Kind::Partial},
         {.suffix = "-tokenizer.json", .kind = Kind::Tokenizer},
+        {.suffix = "-config.json.part", .kind = Kind::Partial},
+        {.suffix = "-config.json", .kind = Kind::Meta},
         {.suffix = "-text.onnx.data", .kind = Kind::Onnx},
         {.suffix = "-text.onnx.tmp", .kind = Kind::Partial},
         {.suffix = "-text.onnx", .kind = Kind::Onnx},
+        {.suffix = "-text.json.tmp", .kind = Kind::Partial},
+        {.suffix = "-text.json", .kind = Kind::Meta},
     },};
 
     std::map<std::string, ModelStorageInfo> by_name;
@@ -111,6 +115,7 @@ namespace detail {
                 case Kind::Weights: info.weights = true; break;
                 case Kind::Tokenizer: info.tokenizer = true; break;
                 case Kind::Onnx: info.onnx = true; break;
+                case Kind::Meta: break;
                 case Kind::Partial: info.partial = true; break;
             }
             const uint64_t sz = entry.file_size(fec);
@@ -130,14 +135,18 @@ namespace detail {
 /// Returns the model-specific files belonging to `name` inside `model_dir` (never shared `tokenizer.json`).
 [[nodiscard]] inline std::vector<std::filesystem::path> model_storage_paths(const std::filesystem::path& model_dir, std::string_view name) {
     if (model_dir.empty() || !detail::valid_model_stem(name)) return {};
-    static constexpr std::array<std::string_view, 7> suffixes = {
+    static constexpr std::array<std::string_view, 11> suffixes = {
         ".safetensors",
         ".safetensors.part",
         "-tokenizer.json",
         "-tokenizer.json.part",
+        "-config.json",
+        "-config.json.part",
         "-text.onnx",
         "-text.onnx.data",
         "-text.onnx.tmp",
+        "-text.json",
+        "-text.json.tmp",
     };
     std::vector<std::filesystem::path> paths;
     paths.reserve(suffixes.size());

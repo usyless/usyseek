@@ -3,31 +3,45 @@
 Interface (a custom script set in settings must provide the same functions):
     load(cfg: dict) -> dict
         cfg:  model_dir, model_name, device ("auto" | "cpu")
-        returns: size (int), resize_mode ("squash" | "shortest" | "longest"), dim, device, backend
+        returns: size (int), resize_mode ("squash" | "shortest" | "longest" | "keep_ratio"),
+                 dim, device, backend, and optionally video_size (int), video_frames (int),
+                 grid_unit (int), variable_size (bool), native_video (bool)
     embed(batch: numpy.ndarray[uint8, N x H x W x 3]) -> numpy.ndarray[float32, N x dim]   (L2 normalised)
+    embed_items(items: list[tuple[numpy.ndarray[uint8, T x H x W x 3], bool]]) -> numpy.ndarray[float32, M x dim]
+        (optional: used when variable_size or native_video is true; each item with is_video=True yields 1 row,
+         otherwise T rows)
     suggest_batch(limit: int) -> int
     benchmark_batch(limit: int) -> int   (fastest batch size that fits in VRAM, optional: falls back to suggest_batch)
     batch_hint() -> int        (0 = no limit; lowered automatically after an out-of-memory error)
     export_text(model_dir, model_name) -> str   (path of the text tower onnx, exported if missing)
 
-The C++ side decodes and resizes images to size x size RGB (using resize_mode) directly into a Win32
-pagefile-backed shared memory mapping, so this module reads uint8 pixels zero-copy from RAM,
-normalises on the device, runs the vision tower, and writes float32 embeddings back into shared memory.
+The C++ side decodes and resizes images directly into a Win32 pagefile-backed shared memory mapping,
+so this module reads uint8 pixels zero-copy from RAM, normalises on the device, runs the vision tower,
+and writes float32 embeddings back into shared memory.
 """
 
+import json
 import os
+import sys
 from contextlib import nullcontext, suppress
 from pathlib import Path
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
 _torch = None
 _np = None
 _model = None
+_model_kind = "open_clip"  # "open_clip" | "mistral_contrastive"
 _device = "cpu"
 _autocast = nullcontext()
 _mean = None
 _inv_std = None
 _dim = 0
 _size = 0
+_video_size = 0
+_grid_unit = 1
 _hint = 0
 
 _BENCH_FIRST_SIZE = 8
@@ -44,6 +58,78 @@ _BENCH_GAIN_RATIO = 1.03
 def _model_paths(model_dir, model_name):
     d = Path(model_dir)
     return d / f"{model_name}.safetensors", d / f"{model_name}-text.onnx"
+
+
+def _config_path(model_dir, model_name):
+    return Path(model_dir) / f"{model_name}-config.json"
+
+
+def _text_meta_path(model_dir, model_name):
+    return Path(model_dir) / f"{model_name}-text.json"
+
+
+def _read_model_config(model_dir, model_name):
+    cfg_path = _config_path(model_dir, model_name)
+    if cfg_path.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    return None
+
+
+def _detect_model_kind(model_dir, model_name, weights_path):
+    cfg = _read_model_config(model_dir, model_name)
+    if cfg is not None and cfg.get("model_type") == "mistral_contrastive":
+        return "mistral_contrastive", cfg
+    if weights_path.is_file():
+        try:
+            from safetensors import safe_open
+
+            with safe_open(str(weights_path), framework="pt", device="cpu") as f:
+                keys = set(f.keys())
+                if "vision_model.patch_merger.merging_layer.weight" in keys or (
+                    "vision_model.contrastive_pre_norm.weight" in keys and "text_model.text_projection.weight" in keys
+                ):
+                    return "mistral_contrastive", cfg or {}
+        except Exception:
+            pass
+    return "open_clip", cfg
+
+
+def _infer_mistral_config(cfg_dict, weights_path):
+    from mistral_contrastive import MistralContrastiveConfig
+
+    merged = dict(cfg_dict or {})
+    if "vision_dim" not in merged and weights_path.is_file():
+        from safetensors import safe_open
+
+        with safe_open(str(weights_path), framework="pt", device="cpu") as f:
+            keys = list(f.keys())
+
+            def _shape(k):
+                return f.get_slice(k).get_shape()
+
+            if "vision_model.patch_conv.weight" in keys:
+                s = _shape("vision_model.patch_conv.weight")
+                merged["vision_dim"] = int(s[0])
+                merged["num_channels"] = int(s[1])
+                merged["patch_size"] = int(s[2])
+            if "vision_model.visual_projection.weight" in keys:
+                merged["projection_dim"] = int(_shape("vision_model.visual_projection.weight")[0])
+            if "text_model.embed_tokens.weight" in keys:
+                s = _shape("text_model.embed_tokens.weight")
+                merged["text_vocab_size"] = int(s[0])
+                merged["text_dim"] = int(s[1])
+            vis_layers = sum(1 for k in keys if k.startswith("vision_model.layers.") and k.endswith(".input_layernorm.weight"))
+            if vis_layers:
+                merged["vision_num_hidden_layers"] = vis_layers
+            txt_layers = sum(1 for k in keys if k.startswith("text_model.layers.") and k.endswith(".input_layernorm.weight"))
+            if txt_layers:
+                merged["text_num_hidden_layers"] = txt_layers
+            tmp_layers = sum(1 for k in keys if k.startswith("temporal_encoder.blocks.") and k.endswith(".norm1.weight"))
+            merged["temporal_num_hidden_layers"] = tmp_layers
+    return MistralContrastiveConfig.from_dict(merged)
 
 
 def _preprocess_cfg(open_clip, model_name, model):
@@ -79,22 +165,109 @@ def _channel_triplet(value, default):
     return vals
 
 
+def _gpu_dtype(torch, prefer_bf16=False):
+    if prefer_bf16 and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
+def _load_mistral(cfg, weights, want_gpu, mistral_cfg_dict):
+    global _model, _model_kind, _device, _autocast, _mean, _inv_std, _dim, _size, _video_size, _grid_unit
+    import torch
+    from safetensors import safe_open
+    from mistral_contrastive import (
+        DEFAULT_IMAGE_SIZE,
+        DEFAULT_VIDEO_FRAMES,
+        DEFAULT_VIDEO_SIZE,
+        IMAGE_MEAN,
+        IMAGE_STD,
+        MistralVisionEngine,
+    )
+
+    mcfg = _infer_mistral_config(mistral_cfg_dict, weights)
+    if want_gpu and torch.cuda.is_available():
+        _device = "cuda"
+        dtype = _gpu_dtype(torch, prefer_bf16=True)
+        _autocast = torch.autocast("cuda", dtype=dtype)
+    else:
+        _device = "cpu"
+        dtype = torch.float32
+        _autocast = nullcontext()
+        torch.set_num_threads(max(1, (os.cpu_count() or 4) - 2))
+
+    with torch.device("meta"):
+        engine = MistralVisionEngine(mcfg)
+
+    state = {}
+    with safe_open(str(weights), framework="pt", device=_device) as f:
+        for k in f.keys():  # noqa: SIM118
+            if k.startswith(("vision_model.", "temporal_encoder.")):
+                t = f.get_tensor(k)
+                if t.is_floating_point():
+                    t = t.to(dtype)
+                state[k] = t
+    if not any(k.startswith("vision_model.") for k in state):
+        raise RuntimeError(f"no vision_model.* weights found in {weights}")
+    engine.load_state_dict(state, assign=True, strict=True)
+    engine.eval()
+
+    _model = engine
+    _model_kind = "mistral_contrastive"
+    _grid_unit = int(mcfg.grid_unit)
+    _size = int(DEFAULT_IMAGE_SIZE)
+    _video_size = int(DEFAULT_VIDEO_SIZE)
+    _mean = (torch.tensor(IMAGE_MEAN, device=_device, dtype=torch.float32).view(1, 3, 1, 1) * 255.0).to(dtype)
+    _inv_std = (1.0 / (torch.tensor(IMAGE_STD, device=_device, dtype=torch.float32).view(1, 3, 1, 1) * 255.0)).to(dtype)
+
+    with torch.inference_mode(), _autocast:
+        probe = torch.zeros((1, 3, _grid_unit, _grid_unit), device=_device, dtype=dtype)
+        _dim = int(engine.encode_images(probe).shape[-1])
+
+    if _device == "cuda":
+        name = torch.cuda.get_device_name(0)
+        backend = "ROCm" if getattr(torch.version, "hip", None) else "CUDA"
+    else:
+        name = "CPU"
+        backend = "CPU"
+
+    return {
+        "size": _size,
+        "video_size": _video_size,
+        "video_frames": int(DEFAULT_VIDEO_FRAMES),
+        "grid_unit": _grid_unit,
+        "resize_mode": "keep_ratio",
+        "variable_size": True,
+        "native_video": engine.temporal_encoder is not None,
+        "dim": _dim,
+        "device": name,
+        "backend": backend,
+        "fallback_cpu": bool(want_gpu and _device == "cpu"),
+        "torch": torch.__version__,
+    }
+
+
 def load(cfg):
-    global _torch, _np, _model, _device, _autocast, _mean, _inv_std, _dim, _size, _hint
+    global _torch, _np, _model, _model_kind, _device, _autocast, _mean, _inv_std, _dim, _size, _video_size, _grid_unit, _hint
     import numpy as np
-    import open_clip
     import torch
     from safetensors import safe_open
 
     _torch = torch
     _np = np
     _hint = 0
+    model_dir = cfg["model_dir"]
     model_name = cfg["model_name"]
-    weights, _ = _model_paths(cfg["model_dir"], model_name)
+    weights, _ = _model_paths(model_dir, model_name)
     if not weights.exists():
         raise FileNotFoundError(f"missing weights: {weights}")
 
     want_gpu = cfg.get("device", "auto") != "cpu"
+    kind, cfg_dict = _detect_model_kind(model_dir, model_name, weights)
+    if kind == "mistral_contrastive":
+        return _load_mistral(cfg, weights, want_gpu, cfg_dict)
+
+    import open_clip
+
     if want_gpu and torch.cuda.is_available():
         _device = "cuda"
         _autocast = torch.autocast("cuda")
@@ -138,10 +311,13 @@ def load(cfg):
             mod.init_non_persistent_buffers()
     model.eval()
     _model = model
+    _model_kind = "open_clip"
 
     pcfg = _preprocess_cfg(open_clip, model_name, model)
     size = pcfg.get("size") or getattr(model.visual, "image_size", None) or 224
     _size = int(size[0] if isinstance(size, (tuple, list)) else size)
+    _video_size = _size
+    _grid_unit = 1
     dtype = torch.float16 if _device == "cuda" else torch.float32
     mean = _channel_triplet(pcfg.get("mean"), (0.5, 0.5, 0.5))
     std = _channel_triplet(pcfg.get("std"), (0.5, 0.5, 0.5))
@@ -163,7 +339,12 @@ def load(cfg):
 
     return {
         "size": _size,
+        "video_size": _video_size,
+        "video_frames": 8,
+        "grid_unit": _grid_unit,
         "resize_mode": pcfg.get("resize_mode") or "shortest",
+        "variable_size": False,
+        "native_video": False,
         "dim": _dim,
         "device": name,
         "backend": backend,
@@ -172,16 +353,99 @@ def load(cfg):
     }
 
 
+def _normalize_batch(batch):
+    torch = _torch
+    x = torch.from_numpy(batch).to(_device, non_blocking=False)
+    x = x.permute(0, 3, 1, 2).to(_mean.dtype)
+    x.sub_(_mean).mul_(_inv_std)
+    return x
+
+
 def _run(batch):
     torch = _torch
     with torch.inference_mode():
-        x = torch.from_numpy(batch).to(_device, non_blocking=False)
-        x = x.permute(0, 3, 1, 2).to(_mean.dtype)
-        x.sub_(_mean).mul_(_inv_std)
+        x = _normalize_batch(batch)
         with _autocast:
-            feats = _model.encode_image(x).float()
-            feats = torch.nn.functional.normalize(feats, dim=-1)
+            if _model_kind == "mistral_contrastive":
+                feats = _model.encode_images(x).float()
+            else:
+                feats = _model.encode_image(x).float()
+                feats = torch.nn.functional.normalize(feats, dim=-1)
     return feats.cpu().numpy()
+
+
+def _run_items(items):
+    """Runs a mixed batch of variable-size images and/or video clips.
+
+    Each element is ``(arr, is_video)`` with ``arr`` of shape ``(T, H, W, 3)`` uint8.
+    When ``is_video`` is true on Mistral, runs the temporal video encoder and emits 1 row;
+    otherwise emits ``T`` rows (1 per frame).
+    """
+    torch = _torch
+    np = _np
+    if not items:
+        return np.empty((0, _dim), dtype=np.float32)
+
+    out_chunks = [None] * len(items)
+    img_slots = []  # (item_idx, T)
+    img_tensors = []
+    vid_slots = []  # item_idx
+    vid_tensors = []
+
+    with torch.inference_mode():
+        for idx, (arr, is_video) in enumerate(items):
+            x = _normalize_batch(arr)
+            if is_video and _model_kind == "mistral_contrastive":
+                vid_slots.append(idx)
+                vid_tensors.append(x)
+            else:
+                img_slots.append((idx, x.shape[0]))
+                for t_i in range(x.shape[0]):
+                    img_tensors.append(x[t_i])
+
+        with _autocast:
+            if img_tensors:
+                if _model_kind == "mistral_contrastive":
+                    img_embs = _model.encode_images(img_tensors).float().cpu().numpy()
+                else:
+                    stacked = torch.stack(img_tensors, dim=0)
+                    img_embs = torch.nn.functional.normalize(_model.encode_image(stacked).float(), dim=-1).cpu().numpy()
+                cursor = 0
+                for idx, count in img_slots:
+                    out_chunks[idx] = img_embs[cursor : cursor + count]
+                    cursor += count
+
+            if vid_tensors:
+                vid_embs = _model.encode_videos(vid_tensors).float().cpu().numpy()
+                for pos, idx in enumerate(vid_slots):
+                    out_chunks[idx] = vid_embs[pos : pos + 1]
+
+    return np.concatenate(out_chunks, axis=0)
+
+
+def embed_items(items):
+    """Splits a variable-size/video item batch on out-of-memory and updates the frame batch hint."""
+    global _hint, _np
+    np = _np
+    if np is None:
+        import numpy as np
+
+        _np = np
+
+    if not items:
+        return np.empty((0, _dim), dtype=np.float32)
+
+    try:
+        return _run_items(items)
+    except Exception as e:
+        if _device != "cuda" or not _is_oom(e) or len(items) <= 1:
+            raise
+
+    _torch.cuda.empty_cache()
+    half = len(items) // 2
+    half_frames = max(1, sum(len(arr) for arr, _ in items[:half]))
+    _hint = half_frames if _hint == 0 else min(_hint, half_frames)
+    return np.concatenate([embed_items(items[:half]), embed_items(items[half:])], axis=0)
 
 
 def embed(batch):
@@ -213,15 +477,24 @@ def batch_hint():
     return _hint
 
 
+def _max_probe_size():
+    """Worst-case square side length for VRAM probing (rounds up to _grid_unit for keep_ratio models)."""
+    unit = max(1, int(_grid_unit))
+    if unit <= 1 or _size <= 0:
+        return _size
+    return (((_size - 1) // unit) + 1) * unit
+
+
 def suggest_batch(limit=128):
-    """Measures VRAM per image with a small probe and fits the batch conservatively
-    so Windows WDDM never spills into shared system RAM when other apps are open."""
+    """Measures VRAM per image with a small probe at the maximum possible input size and fits the batch
+    conservatively so Windows WDDM never spills into shared system RAM when other apps are open."""
     torch = _torch
     limit = max(1, int(limit))
     if _device != "cuda":
         return min(limit, 16)
     import numpy as np
 
+    probe_side = _max_probe_size()
     probe_n = min(8, limit)
     probe_oom = False
     while True:
@@ -230,7 +503,7 @@ def suggest_batch(limit=128):
         base_res = torch.cuda.memory_reserved()
         torch.cuda.reset_peak_memory_stats()
         try:
-            _run(np.zeros((probe_n, _size, _size, 3), dtype=np.uint8))
+            _run(np.zeros((probe_n, probe_side, probe_side, 3), dtype=np.uint8))
             break
         except Exception as e:  # torch.OutOfMemoryError, HIP/CUDA OOM RuntimeError
             if not _is_oom(e) or probe_n <= 1:
@@ -244,8 +517,8 @@ def suggest_batch(limit=128):
         torch.cuda.max_memory_reserved() - base_res,
     )
     # 2x safety factor for MIOpen/cuBLAS workspaces + caching allocator fragmentation,
-    # with a minimum floor proportional to image resolution (~22 MB at 336x336).
-    min_per_img = max(16 << 20, _size * _size * 3 * 64)
+    # with a minimum floor proportional to image resolution (~22 MB at 336x336, ~38 MB at 448x448).
+    min_per_img = max(16 << 20, probe_side * probe_side * 3 * 64)
     per_image = max(min_per_img, int((peak_delta / probe_n) * 2.0))
 
     free, total = torch.cuda.mem_get_info()
@@ -332,8 +605,10 @@ def benchmark_batch(limit=128):
     import time
     import numpy as np
 
+    probe_side = _max_probe_size()
+
     def measure(size):
-        frames = np.zeros((size, _size, _size, 3), dtype=np.uint8)
+        frames = np.zeros((size, probe_side, probe_side, 3), dtype=np.uint8)
 
         def run_once():
             start = time.perf_counter()
@@ -363,18 +638,284 @@ def _build_text_meta_buffer(torch, parent, attr, buf):
     return torch.zeros(buf.shape, dtype=buf.dtype, device="cpu")
 
 
+def _quantize_onnx_linear_int8(onnx_in_path, onnx_out_path, data_filename, block_size=64):
+    """Blockwise 8-bit weight-only quantization of 2D MatMul/Gemm weights via ORT ``com.microsoft::MatMulNBits``.
+
+    Keeps activations in full float32 (avoiding severe accuracy loss from causal-transformer BOS
+    attention-sink outliers under per-tensor DynamicQuantizeLinear), stays 8-bit in both disk and
+    RAM (~1.0 GB for Mistral's 783M text tower vs ~3.1 GB FP32), and runs via ONNX Runtime's
+    MLAS CPU kernels without requiring extra Python packages.
+    """
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    model = onnx.load(str(onnx_in_path), load_external_data=True)
+    graph = model.graph
+
+    init_map = {init.name: init for init in graph.initializer}
+    consumer_count = {}
+    for node in graph.node:
+        for inp in node.input:
+            if inp:
+                consumer_count[inp] = consumer_count.get(inp, 0) + 1
+
+    # Map Transpose(perm=[1, 0]) of a 2D float initializer -> (transpose_node, src_init_name)
+    transpose_of_init = {}
+    for node in graph.node:
+        if node.op_type == "Transpose" and len(node.input) == 1 and node.input[0] in init_map:
+            perm = None
+            for attr in node.attribute:
+                if attr.name == "perm":
+                    perm = list(attr.ints)
+            src = init_map[node.input[0]]
+            if len(src.dims) == 2 and (perm is None or perm == [1, 0]):
+                transpose_of_init[node.output[0]] = (node, node.input[0])
+
+    new_nodes = []
+    new_inits = []
+    removed_inits = set()
+    removed_transposes = set()
+    q_idx = 0
+
+    def _get_float_2d(name):
+        init = init_map.get(name)
+        if init is None or len(init.dims) != 2:
+            return None
+        if init.data_type not in (TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            return None
+        return numpy_helper.to_array(init).astype(np.float32, copy=False)
+
+    def _emit_matmul_nbits(a_name, w_nk, out_name, bias_name=None):
+        nonlocal q_idx
+        n_out, k_in = w_nk.shape
+        bs = block_size
+        n_blocks = (k_in + bs - 1) // bs
+        padded_k = n_blocks * bs
+        if padded_k != k_in:
+            w_pad = np.zeros((n_out, padded_k), dtype=np.float32)
+            w_pad[:, :k_in] = w_nk
+        else:
+            w_pad = w_nk
+        blocks = w_pad.reshape(n_out, n_blocks, bs)
+        scales = (np.maximum(np.max(np.abs(blocks), axis=-1), 1e-8) / 127.0).astype(np.float32)
+        q_u8 = np.clip(np.round(blocks / scales[:, :, None]) + 128.0, 0, 255).astype(np.uint8)
+        scales_flat = np.ascontiguousarray(scales.reshape(-1))
+
+        prefix = f"__usy_q8_{q_idx}"
+        q_idx += 1
+        b_name = f"{prefix}_b"
+        s_name = f"{prefix}_s"
+        new_inits.append(numpy_helper.from_array(np.ascontiguousarray(q_u8), name=b_name))
+        new_inits.append(numpy_helper.from_array(scales_flat, name=s_name))
+
+        mm_out = f"{prefix}_mm" if bias_name else out_name
+        new_nodes.append(
+            helper.make_node(
+                "MatMulNBits",
+                [a_name, b_name, s_name],
+                [mm_out],
+                domain="com.microsoft",
+                K=int(k_in),
+                N=int(n_out),
+                bits=8,
+                block_size=int(bs),
+                accuracy_level=4,
+            )
+        )
+        if bias_name:
+            new_nodes.append(helper.make_node("Add", [mm_out, bias_name], [out_name]))
+
+    for node in graph.node:
+        if node.op_type == "MatMul" and len(node.input) == 2:
+            a_name, b_name = node.input
+            w_nk = None
+            src_init_name = None
+            t_node = None
+            if b_name in init_map:
+                w_kn = _get_float_2d(b_name)
+                if w_kn is not None:
+                    w_nk = np.ascontiguousarray(w_kn.T)
+                src_init_name = b_name
+            elif b_name in transpose_of_init:
+                t_node, src_init_name = transpose_of_init[b_name]
+                w_nk = _get_float_2d(src_init_name)
+
+            if w_nk is not None and w_nk.size >= 4096:
+                _emit_matmul_nbits(a_name, w_nk, node.output[0])
+                if t_node is not None and consumer_count.get(b_name, 0) <= 1:
+                    removed_transposes.add(id(t_node))
+                consumer_count[src_init_name] = consumer_count.get(src_init_name, 1) - 1
+                if consumer_count.get(src_init_name, 0) <= 0:
+                    removed_inits.add(src_init_name)
+                continue
+
+        elif node.op_type == "Gemm" and len(node.input) >= 2 and node.input[1] in init_map:
+            attrs = {a.name: a for a in node.attribute}
+            alpha = attrs["alpha"].f if "alpha" in attrs else 1.0
+            beta = attrs["beta"].f if "beta" in attrs else 1.0
+            trans_a = attrs["transA"].i if "transA" in attrs else 0
+            trans_b = attrs["transB"].i if "transB" in attrs else 0
+            bias_name = node.input[2] if len(node.input) == 3 and node.input[2] else None
+            if trans_a == 0 and abs(alpha - 1.0) < 1e-6 and (bias_name is None or abs(beta - 1.0) < 1e-6):
+                b_name = node.input[1]
+                w_raw = _get_float_2d(b_name)
+                if w_raw is not None and w_raw.size >= 4096:
+                    w_nk = np.ascontiguousarray(w_raw) if trans_b else np.ascontiguousarray(w_raw.T)
+                    _emit_matmul_nbits(node.input[0], w_nk, node.output[0], bias_name=bias_name)
+                    consumer_count[b_name] = consumer_count.get(b_name, 1) - 1
+                    if consumer_count.get(b_name, 0) <= 0:
+                        removed_inits.add(b_name)
+                    continue
+
+        new_nodes.append(node)
+
+    if removed_transposes:
+        new_nodes = [n for n in new_nodes if id(n) not in removed_transposes]
+
+    if q_idx > 0 and not any(op.domain == "com.microsoft" for op in model.opset_import):
+        model.opset_import.append(helper.make_opsetid("com.microsoft", 1))
+
+    kept_inits = [init for init in graph.initializer if init.name not in removed_inits]
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    del graph.initializer[:]
+    graph.initializer.extend(kept_inits)
+    graph.initializer.extend(new_inits)
+
+    onnx.save_model(
+        model,
+        str(onnx_out_path),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location=data_filename,
+        size_threshold=1024,
+    )
+    return q_idx
+
+
+def _write_text_meta_atomic(meta_path, meta_dict):
+    import tempfile
+
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=meta_path.parent, prefix=f".{meta_path.name}.", suffix=".tmp", delete=False
+    ) as tf:
+        json.dump(meta_dict, tf, indent=2)
+        tmp_name = tf.name
+    try:
+        os.replace(tmp_name, meta_path)
+    except Exception:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _ensure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            with suppress(Exception):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _export_mistral_text(weights, onnx_path, meta_path, cfg_dict):
+    import tempfile
+    import torch
+    from safetensors import safe_open
+    from mistral_contrastive import MistralContrastiveTextModel, MistralTextOnnxWrapper
+
+    _ensure_utf8_stdio()
+    mcfg = _infer_mistral_config(cfg_dict, weights)
+    with torch.device("meta"):
+        text_model = MistralContrastiveTextModel(mcfg)
+
+    sd = {}
+    with safe_open(str(weights), framework="pt", device="cpu") as f:
+        for k in f.keys():  # noqa: SIM118
+            if k.startswith("text_model."):
+                t = f.get_tensor(k)
+                if t.is_floating_point():
+                    t = t.float()
+                sd[k[len("text_model.") :]] = t
+    if not sd:
+        raise RuntimeError(f"no text_model.* weights found in {weights}")
+    text_model.load_state_dict(sd, assign=True, strict=True)
+    text_model.eval()
+
+    wrapper = MistralTextOnnxWrapper(text_model).eval()
+    del text_model
+    del sd
+
+    # Non-unit sequence length (8) avoids 0/1 dimension specialization in torch.export/dynamo.
+    sample = torch.tensor([[1, 10, 20, 30, 40, 50, 60, mcfg.eos_token_id]], dtype=torch.long)
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=onnx_path.parent, prefix=f".{onnx_path.name}.") as tmp_dir:
+        tmp_raw = Path(tmp_dir) / "raw.onnx"
+        tmp_onnx = Path(tmp_dir) / onnx_path.name
+        with torch.no_grad():
+            export_kwargs = {
+                "input_names": ["input_ids"],
+                "output_names": ["text_embeddings"],
+                "opset_version": 18,
+            }
+            try:
+                seq_dim = torch.export.Dim("seq_len", min=2, max=8192)
+                torch.onnx.export(
+                    wrapper,
+                    (sample,),
+                    str(tmp_raw),
+                    dynamic_shapes={"input_ids": {1: seq_dim}},
+                    **export_kwargs,
+                )
+            except Exception:
+                torch.onnx.export(
+                    wrapper,
+                    (sample,),
+                    str(tmp_raw),
+                    dynamic_axes={"input_ids": {1: "seq_len"}},
+                    dynamo=False,
+                    **export_kwargs,
+                )
+        del wrapper
+        _quantize_onnx_linear_int8(tmp_raw, tmp_onnx, f"{onnx_path.name}.data")
+
+        tmp_data = tmp_onnx.with_name(f"{onnx_path.name}.data")
+        final_data = onnx_path.with_name(f"{onnx_path.name}.data")
+        if tmp_data.exists():
+            os.replace(tmp_data, final_data)
+        elif final_data.exists():
+            with suppress(OSError):
+                final_data.unlink()
+        os.replace(tmp_onnx, onnx_path)
+
+    _write_text_meta_atomic(meta_path, {"lowercase": False, "dynamic_seq": True, "max_length": 512})
+    return str(onnx_path)
+
+
 def export_text(model_dir, model_name):
     """One-time export of the text tower to ONNX so the search UI never needs torch."""
     weights, onnx_path = _model_paths(model_dir, model_name)
+    meta_path = _text_meta_path(model_dir, model_name)
     if onnx_path.exists():
+        # Ensure Mistral text metadata exists if the ONNX file was kept from an earlier export.
+        if not meta_path.exists() and weights.exists():
+            kind, _ = _detect_model_kind(model_dir, model_name, weights)
+            if kind == "mistral_contrastive":
+                _write_text_meta_atomic(meta_path, {"lowercase": False, "dynamic_seq": True, "max_length": 512})
         return str(onnx_path)
     if not weights.exists():
         raise FileNotFoundError(f"missing weights: {weights}")
+
+    kind, cfg_dict = _detect_model_kind(model_dir, model_name, weights)
+    if kind == "mistral_contrastive":
+        return _export_mistral_text(weights, onnx_path, meta_path, cfg_dict)
 
     import tempfile
     import open_clip
     import torch
     from safetensors import safe_open
+
+    _ensure_utf8_stdio()
 
     with torch.device("meta"):
         m = open_clip.create_model(model_name, pretrained=None, device="meta")
@@ -518,13 +1059,35 @@ def _run_worker(pipe_name, custom_script=""):
                             raise RuntimeError("embed called before load")
                         req_shm = msg["shm"]
                         req_bytes = int(msg["shm_bytes"])
-                        frames = int(msg["frames"])
-                        if frames <= 0:
-                            raise ValueError(f"invalid frame count: {frames}")
-                        in_count = frames * size * size * 3
-                        out_count = frames * dim
+                        items_spec = msg.get("items")
+                        if items_spec is not None:
+                            if not items_spec:
+                                raise ValueError("invalid empty items list")
+                            in_count = 0
+                            out_rows = 0
+                            parsed_items = []
+                            for it in items_spec:
+                                t_frames = int(it["frames"])
+                                w_px = int(it["width"])
+                                h_px = int(it["height"])
+                                is_vid = bool(it.get("video", False))
+                                if t_frames <= 0 or w_px <= 0 or h_px <= 0:
+                                    raise ValueError(f"invalid item geometry: {t_frames}x{h_px}x{w_px}")
+                                n_bytes = t_frames * h_px * w_px * 3
+                                parsed_items.append((in_count, n_bytes, t_frames, h_px, w_px, is_vid))
+                                in_count += n_bytes
+                                out_rows += 1 if is_vid else t_frames
+                            out_count = out_rows * dim
+                        else:
+                            frames = int(msg["frames"])
+                            if frames <= 0:
+                                raise ValueError(f"invalid frame count: {frames}")
+                            in_count = frames * size * size * 3
+                            out_rows = frames
+                            out_count = frames * dim
+                            parsed_items = None
                         if in_count > req_bytes or out_count * 4 > req_bytes:
-                            raise ValueError(f"shared memory too small ({req_bytes} bytes) for {frames} frames")
+                            raise ValueError(f"shared memory too small ({req_bytes} bytes) for {out_rows} outputs")
                         if req_shm != shm_name or req_bytes != shm_bytes or shm_map is None:
                             if shm_map is not None:
                                 with suppress(BufferError):
@@ -535,13 +1098,29 @@ def _run_worker(pipe_name, custom_script=""):
                             shm_map = mmap.mmap(-1, req_bytes, tagname=req_shm, access=mmap.ACCESS_WRITE)
                             shm_name = req_shm
                             shm_bytes = req_bytes
-                        arr = np.frombuffer(shm_map, dtype=np.uint8, count=in_count).reshape((frames, size, size, 3))
-                        try:
-                            emb = np.ascontiguousarray(target.embed(arr), dtype=np.float32)
-                        finally:
-                            del arr
+                        if parsed_items is not None:
+                            item_views = []
+                            try:
+                                for off, n_bytes, t_frames, h_px, w_px, is_vid in parsed_items:
+                                    item_views.append(
+                                        (
+                                            np.frombuffer(shm_map, dtype=np.uint8, count=n_bytes, offset=off).reshape(
+                                                (t_frames, h_px, w_px, 3)
+                                            ),
+                                            is_vid,
+                                        )
+                                    )
+                                emb = np.ascontiguousarray(target.embed_items(item_views), dtype=np.float32)
+                            finally:
+                                item_views.clear()
+                        else:
+                            arr = np.frombuffer(shm_map, dtype=np.uint8, count=in_count).reshape((out_rows, size, size, 3))
+                            try:
+                                emb = np.ascontiguousarray(target.embed(arr), dtype=np.float32)
+                            finally:
+                                del arr
                         if emb.size != out_count:
-                            raise ValueError(f"embed returned {emb.size} floats, expected {out_count} ({frames}x{dim})")
+                            raise ValueError(f"embed returned {emb.size} floats, expected {out_count} ({out_rows}x{dim})")
                         out_arr = np.frombuffer(shm_map, dtype=np.float32, count=out_count)
                         try:
                             out_arr[:] = emb.ravel()

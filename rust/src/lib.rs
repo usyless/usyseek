@@ -1597,6 +1597,55 @@ pub unsafe extern "C" fn usy_qd_facet_tags(
 pub struct UsyTokenizer {
     tok: Tokenizer,
     ctx: usize,
+    pad_to_max: bool,
+}
+
+/// Loads a HuggingFace tokenizer JSON file and configures truncation to `max_length`.
+/// When `pad_to_max` is true, pads sequences to fixed length `max_length` with `pad_id = 0`;
+/// otherwise disables padding so `usy_tok_encode` returns the actual token count (`<= max_length`).
+///
+/// # Safety
+///
+/// `path` (when non-empty) must point to readable bytes; `out` must be null or uniquely writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn usy_tok_load_ex(
+    path: UsyStr,
+    max_length: usize,
+    pad_to_max: bool,
+    out: *mut UsyBuf,
+) -> *mut UsyTokenizer {
+    if max_length == 0 {
+        unsafe { write_out(out, "max_length must be > 0".into()) };
+        return ptr::null_mut();
+    }
+    let mut tok = match Tokenizer::from_file(path.as_str()) {
+        Ok(t) => t,
+        Err(e) => {
+            unsafe { write_out(out, e.to_string()) };
+            return ptr::null_mut();
+        }
+    };
+    if let Err(e) = tok.with_truncation(Some(TruncationParams {
+        max_length,
+        ..Default::default()
+    })) {
+        unsafe { write_out(out, e.to_string()) };
+        return ptr::null_mut();
+    }
+    if pad_to_max {
+        tok.with_padding(Some(PaddingParams {
+            strategy: PaddingStrategy::Fixed(max_length),
+            pad_id: 0,
+            ..Default::default()
+        }));
+    } else {
+        tok.with_padding(None);
+    }
+    Box::into_raw(Box::new(UsyTokenizer {
+        tok,
+        ctx: max_length,
+        pad_to_max,
+    }))
 }
 
 /// Loads a HuggingFace tokenizer JSON file and configures fixed truncation/padding to `context_length`.
@@ -1610,36 +1659,14 @@ pub unsafe extern "C" fn usy_tok_load(
     context_length: usize,
     out: *mut UsyBuf,
 ) -> *mut UsyTokenizer {
-    let mut tok = match Tokenizer::from_file(path.as_str()) {
-        Ok(t) => t,
-        Err(e) => {
-            unsafe { write_out(out, e.to_string()) };
-            return ptr::null_mut();
-        }
-    };
-    if let Err(e) = tok.with_truncation(Some(TruncationParams {
-        max_length: context_length,
-        ..Default::default()
-    })) {
-        unsafe { write_out(out, e.to_string()) };
-        return ptr::null_mut();
-    }
-    tok.with_padding(Some(PaddingParams {
-        strategy: PaddingStrategy::Fixed(context_length),
-        pad_id: 0,
-        ..Default::default()
-    }));
-    Box::into_raw(Box::new(UsyTokenizer {
-        tok,
-        ctx: context_length,
-    }))
+    unsafe { usy_tok_load_ex(path, context_length, true, out) }
 }
 
-/// Frees a `UsyTokenizer` handle returned by `usy_tok_load`.
+/// Frees a `UsyTokenizer` handle returned by `usy_tok_load` / `usy_tok_load_ex`.
 ///
 /// # Safety
 ///
-/// `t` must be null or a live pointer returned by `usy_tok_load` not yet freed or used concurrently.
+/// `t` must be null or a live pointer returned by `usy_tok_load` / `usy_tok_load_ex` not yet freed or used concurrently.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn usy_tok_free(t: *mut UsyTokenizer) {
     if !t.is_null() {
@@ -1647,11 +1674,14 @@ pub unsafe extern "C" fn usy_tok_free(t: *mut UsyTokenizer) {
     }
 }
 
-/// Writes exactly `context_length` ids into `ids`. Returns the count written, 0 on failure.
+/// Encodes `text` into `ids` (which must hold at least `max_length` elements).
+/// For fixed-padding tokenizers, writes and returns `max_length`.
+/// For dynamic-length tokenizers (`pad_to_max == false`), writes and returns the actual token count (`1..=max_length`).
+/// Returns 0 on failure.
 ///
 /// # Safety
 ///
-/// `t` must be null or valid; `text` must be valid; `ids` must be null or point to `context_length` writable `i64` elements.
+/// `t` must be null or valid; `text` must be valid; `ids` must be null or point to `max_length` writable `i64` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn usy_tok_encode(
     t: *mut UsyTokenizer,
@@ -1668,13 +1698,24 @@ pub unsafe extern "C" fn usy_tok_encode(
     let Ok(enc) = t.tok.encode(text.as_str(), true) else {
         return 0;
     };
-    // Zero via raw pointer before creating `&mut [i64]` so uninitialized C++ stack buffers are sound.
-    unsafe { ptr::write_bytes(ids, 0, t.ctx) };
-    let out = unsafe { slice::from_raw_parts_mut(ids, t.ctx) };
-    for (o, &i) in out.iter_mut().zip(enc.get_ids()) {
-        *o = i as i64;
+    let enc_ids = enc.get_ids();
+    if t.pad_to_max {
+        // Zero via raw pointer before creating `&mut [i64]` so uninitialized C++ stack buffers are sound.
+        unsafe { ptr::write_bytes(ids, 0, t.ctx) };
+        let out = unsafe { slice::from_raw_parts_mut(ids, t.ctx) };
+        for (o, &i) in out.iter_mut().zip(enc_ids) {
+            *o = i as i64;
+        }
+        return t.ctx;
     }
-    t.ctx
+    let n = enc_ids.len().min(t.ctx);
+    if n == 0 {
+        return 0;
+    }
+    for (idx, &tok_id) in enc_ids.iter().take(n).enumerate() {
+        unsafe { ids.add(idx).write(tok_id as i64) };
+    }
+    n
 }
 
 #[unsafe(no_mangle)]
@@ -2196,5 +2237,85 @@ mod tests {
 
         unsafe { usy_qd_free(q) };
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tokenizer_fixed_and_dynamic_modes() {
+        let tok_path =
+            std::env::temp_dir().join(format!("usyseek_tok_test_{}.json", std::process::id()));
+        // Minimal WordLevel tokenizer with BOS=1, EOS=2 TemplateProcessing (same pattern as Mistral)
+        let tok_json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 1, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 3, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"SpecialToken": {"id": "</s>", "type_id": 0}}
+                ],
+                "pair": [],
+                "special_tokens": {
+                    "<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]},
+                    "</s>": {"id": "</s>", "ids": [2], "tokens": ["</s>"]}
+                }
+            },
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3, "red": 4, "cat": 5, "blue": 6, "dog": 7, "hat": 8},
+                "unk_token": "<unk>"
+            }
+        }"#;
+        fs::write(&tok_path, tok_json).unwrap();
+        let path_str = tok_path.to_string_lossy().into_owned();
+        let ustr = |s: &str| UsyStr {
+            ptr: s.as_ptr(),
+            len: s.len(),
+        };
+
+        // Fixed padding mode
+        let mut buf = usy_buf_empty();
+        let fixed = unsafe { usy_tok_load(ustr(&path_str), 6, &mut buf) };
+        unsafe { usy_buf_free(buf) };
+        assert!(!fixed.is_null());
+        let mut ids = [-1i64; 6];
+        let n = unsafe { usy_tok_encode(fixed, ustr("red cat"), ids.as_mut_ptr()) };
+        assert_eq!(n, 6);
+        assert_eq!(ids, [1, 4, 5, 2, 0, 0]);
+        unsafe { usy_tok_free(fixed) };
+
+        // Dynamic unpadded mode
+        let mut buf = usy_buf_empty();
+        let dyn_tok = unsafe { usy_tok_load_ex(ustr(&path_str), 5, false, &mut buf) };
+        unsafe { usy_buf_free(buf) };
+        assert!(!dyn_tok.is_null());
+        let mut dyn_ids = [-1i64; 5];
+        let n_short = unsafe { usy_tok_encode(dyn_tok, ustr("red cat"), dyn_ids.as_mut_ptr()) };
+        assert_eq!(n_short, 4);
+        assert_eq!(&dyn_ids[..n_short], &[1, 4, 5, 2]);
+
+        // Dynamic truncation preserves BOS and EOS within max_length=5
+        let n_long = unsafe {
+            usy_tok_encode(
+                dyn_tok,
+                ustr("red cat blue dog hat"),
+                dyn_ids.as_mut_ptr(),
+            )
+        };
+        assert_eq!(n_long, 5);
+        assert_eq!(dyn_ids, [1, 4, 5, 6, 2]);
+        unsafe { usy_tok_free(dyn_tok) };
+
+        let _ = fs::remove_file(&tok_path);
     }
 }

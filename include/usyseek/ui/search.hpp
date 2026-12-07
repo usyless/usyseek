@@ -161,41 +161,46 @@ public:
         }
 
         try {
-            std::array<int64_t, 256> stack_ids; // NOLINT(cppcoreguidelines-pro-type-member-init)
+            std::array<int64_t, 512> stack_ids; // NOLINT(cppcoreguidelines-pro-type-member-init)
             std::vector<int64_t> heap_ids;
             int64_t* ids_ptr = stack_ids.data();
             if (model->ctx > stack_ids.size()) {
                 heap_ids.assign(model->ctx, 0);
                 ids_ptr = heap_ids.data();
             }
-            const std::string u = to_utf8(lower(text));
-            if (usy_tok_encode(model->tok, ustr(u), ids_ptr) != model->ctx) {
+            std::string u = to_utf8(model->lowercase ? lower(text) : text);
+            if (!model->prefix.empty() || !model->suffix.empty()) {
+                u = ulp::str::concat_strings(model->prefix, u, model->suffix);
+            }
+            const size_t tok_len = usy_tok_encode(model->tok, ustr(u), ids_ptr);
+            const bool bad_len = model->dynamic_seq ? (tok_len == 0 || tok_len > model->ctx) : (tok_len != model->ctx);
+            if (bad_len) {
                 if (err) *err = L"Tokenizer failed";
                 return std::nullopt;
             }
 
             const auto mem = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
-            const std::array<int64_t, 2> shape = {1, static_cast<int64_t>(model->ctx)};
+            const std::array<int64_t, 2> shape = {1, static_cast<int64_t>(tok_len)};
 
-            std::array<int32_t, 256> stack_ids32; // NOLINT(cppcoreguidelines-pro-type-member-init)
+            std::array<int32_t, 512> stack_ids32; // NOLINT(cppcoreguidelines-pro-type-member-init)
             std::vector<int32_t> heap_ids32;
             Ort::Value input{nullptr};
             if (model->in_elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
                 int32_t* ids32_ptr = stack_ids32.data();
-                if (model->ctx > stack_ids32.size()) {
-                    heap_ids32.resize(model->ctx);
+                if (tok_len > stack_ids32.size()) {
+                    heap_ids32.resize(tok_len);
                     ids32_ptr = heap_ids32.data();
                 }
-                for (size_t k = 0; k < model->ctx; ++k) {
+                for (size_t k = 0; k < tok_len; ++k) {
                     if (ids_ptr[k] < std::numeric_limits<int32_t>::min() || ids_ptr[k] > std::numeric_limits<int32_t>::max()) {
                         if (err) *err = L"Token ID out of int32 range";
                         return std::nullopt;
                     }
                     ids32_ptr[k] = static_cast<int32_t>(ids_ptr[k]);
                 }
-                input = Ort::Value::CreateTensor<int32_t>(mem, ids32_ptr, model->ctx, shape.data(), shape.size());
+                input = Ort::Value::CreateTensor<int32_t>(mem, ids32_ptr, tok_len, shape.data(), shape.size());
             } else {
-                input = Ort::Value::CreateTensor<int64_t>(mem, ids_ptr, model->ctx, shape.data(), shape.size());
+                input = Ort::Value::CreateTensor<int64_t>(mem, ids_ptr, tok_len, shape.data(), shape.size());
             }
 
             const std::array<const char*, 1> in_names = {model->in_name.c_str()};
@@ -249,12 +254,24 @@ public:
 
 private:
     static constexpr size_t MAX_CONTEXT_LENGTH = 65536;
+    static constexpr size_t DEFAULT_DYNAMIC_MAX_LENGTH = 512;
+
+    struct TextMeta {
+        bool lowercase = true;
+        bool dynamic_seq = false;
+        size_t max_length = 0;
+        std::string prefix;
+        std::string suffix;
+    };
 
     struct Model {
         std::shared_ptr<Ort::Env> env; // declared before session so session is always destroyed first
         std::unique_ptr<Ort::Session> session;
         UsyTokenizer* tok = nullptr;
         size_t ctx = 0;
+        bool dynamic_seq = false;
+        bool lowercase = true;
+        std::string prefix, suffix;
         ONNXTensorElementDataType in_elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
         std::string in_name, out_name;
 
@@ -269,26 +286,28 @@ private:
     };
 
     struct ModelPaths {
-        fs::path weights, onnx, onnx_data, tokenizer, shared_tokenizer;
+        fs::path weights, config, onnx, onnx_data, text_meta, tokenizer, shared_tokenizer;
     };
     static ModelPaths model_paths(const fs::path& dir, const std::string& name) {
         const std::wstring w = to_wide(name);
         return {
             .weights = dir / ulp::str::concat_strings(w, L".safetensors"),
+            .config = dir / ulp::str::concat_strings(w, L"-config.json"),
             .onnx = dir / ulp::str::concat_strings(w, L"-text.onnx"),
             .onnx_data = dir / ulp::str::concat_strings(w, L"-text.onnx.data"),
+            .text_meta = dir / ulp::str::concat_strings(w, L"-text.json"),
             .tokenizer = dir / ulp::str::concat_strings(w, L"-tokenizer.json"),
             .shared_tokenizer = dir / L"tokenizer.json",
         };
     }
 
     /// Size and modification time of every file a load depends on (0 = missing).
-    using FileSignature = std::array<uint64_t, 10>;
+    using FileSignature = std::array<uint64_t, 14>;
     static FileSignature file_signature(const fs::path& dir, const std::string& name) {
         const ModelPaths p = model_paths(dir, name);
         FileSignature sig{};
         size_t i = 0;
-        for (const fs::path* f : {&p.weights, &p.onnx, &p.onnx_data, &p.tokenizer, &p.shared_tokenizer}) {
+        for (const fs::path* f : {&p.weights, &p.config, &p.onnx, &p.onnx_data, &p.text_meta, &p.tokenizer, &p.shared_tokenizer}) {
             WIN32_FILE_ATTRIBUTE_DATA d{};
             if (GetFileAttributesExW(f->c_str(), GetFileExInfoStandard, &d)) {
                 sig[i] = (static_cast<uint64_t>(d.nFileSizeHigh) << 32u) | d.nFileSizeLow;
@@ -366,7 +385,10 @@ private:
     std::shared_ptr<const Model> load_model(const fs::path& model_dir, const std::string& model_name) {
         const ModelPaths paths = model_paths(model_dir, model_name);
         std::error_code ec;
-        const fs::path& tok = !fs::exists(paths.tokenizer, ec) && fs::exists(paths.shared_tokenizer, ec) ? paths.shared_tokenizer : paths.tokenizer;
+        const bool allow_shared_tok = model_name != "Mistral-Multimodal-Embed-1B";
+        const fs::path& tok = (!fs::exists(paths.tokenizer, ec) && allow_shared_tok && fs::exists(paths.shared_tokenizer, ec))
+                                  ? paths.shared_tokenizer
+                                  : paths.tokenizer;
         if (!fs::exists(paths.onnx, ec)) {
             if (!fs::exists(paths.weights, ec)) {
                 throw std::runtime_error(concat_utf8("Model weights missing (", paths.weights.filename(), ") - download the model in Settings"));
@@ -389,7 +411,7 @@ private:
                 } else {
                     std::array<HANDLE, 2> waits{pi.hProcess, stop_evt_.get()};
                     const DWORD n = stop_evt_ ? 2u : 1u;
-                    const DWORD wr = WaitForMultipleObjects(n, waits.data(), FALSE, 180'000);
+                    const DWORD wr = WaitForMultipleObjects(n, waits.data(), FALSE, 300'000);
                     if (wr != WAIT_OBJECT_0) {
                         timed_out = wr == WAIT_TIMEOUT;
                         TerminateProcess(pi.hProcess, 1);
@@ -442,7 +464,13 @@ private:
         }
         model->in_elem_type = in_elem;
 
+        TextMeta meta{};
+        if (fs::exists(paths.text_meta, ec)) {
+            meta = load_json_file<TextMeta>(paths.text_meta);
+        }
+
         model->ctx = 77;
+        model->dynamic_seq = false;
         if (in_info.HasShape()) {
             const auto in_shape = in_info.GetShape();
             if (in_shape.size() != 2) {
@@ -456,8 +484,15 @@ private:
                     throw std::runtime_error("Text ONNX model context length exceeds supported limit");
                 }
                 model->ctx = static_cast<size_t>(in_shape[1]);
+            } else {
+                model->dynamic_seq = true;
+                const size_t wanted = meta.max_length > 0 ? meta.max_length : DEFAULT_DYNAMIC_MAX_LENGTH;
+                model->ctx = std::clamp<size_t>(wanted, 1, MAX_CONTEXT_LENGTH);
             }
         }
+        model->lowercase = meta.lowercase;
+        model->prefix = std::move(meta.prefix);
+        model->suffix = std::move(meta.suffix);
 
         const Ort::TypeInfo out_type = model->session->GetOutputTypeInfo(0);
         if (out_type.GetONNXType() != ONNX_TYPE_TENSOR) {
@@ -482,7 +517,7 @@ private:
 
         RustBuf terr;
         const std::string tok_path = to_utf8(tok.wstring());
-        model->tok = usy_tok_load(ustr(tok_path), model->ctx, &terr.b);
+        model->tok = usy_tok_load_ex(ustr(tok_path), model->ctx, !model->dynamic_seq, &terr.b);
         if (!model->tok) throw std::runtime_error(ulp::str::concat_strings("Tokenizer failed to load: ", terr.str()));
         return model;
     }

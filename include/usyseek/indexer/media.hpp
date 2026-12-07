@@ -2,6 +2,7 @@
 
 #include <usyseek/common.hpp>
 #include <usyseek/indexer/media_exts.hpp>
+#include <usyseek/indexer/resize_math.hpp>
 #include <usyseek/svg.hpp>
 
 #include <mfapi.h>
@@ -17,14 +18,6 @@
 
 namespace usyseek::media {
 
-enum class ResizeMode : uint8_t { Squash, Shortest, Longest };
-
-inline ResizeMode parse_resize_mode(std::string_view s) noexcept {
-    if (s == "shortest") return ResizeMode::Shortest;
-    if (s == "longest") return ResizeMode::Longest;
-    return ResizeMode::Squash;
-}
-
 inline int kind_of(std::wstring_view path) {
     const auto dot = path.find_last_of(L'.');
     if (dot == std::wstring_view::npos) return -1;
@@ -34,8 +27,10 @@ inline int kind_of(std::wstring_view path) {
     return -1;
 }
 
-/// One network-ready input: size x size x 3 RGB bytes.
+/// One network-ready input: width x height x 3 RGB bytes.
 struct Frame {
+    uint32_t width = 0;
+    uint32_t height = 0;
     std::vector<uint8_t> rgb;
 };
 
@@ -49,7 +44,8 @@ struct Decoded {
 /// Per-thread decoder (owns its WIC factory; call from a COM MTA thread).
 class Decoder {
 public:
-    Decoder(uint32_t size, ResizeMode mode) noexcept : size_{size}, mode_{mode} {
+    Decoder(uint32_t size, ResizeMode mode, uint32_t grid_unit = 1, uint32_t video_size = 0) noexcept
+        : size_{size}, video_size_{video_size > 0 ? video_size : size}, grid_unit_{std::max(1u, grid_unit)}, mode_{mode} {
         if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_)))) {
             wic_.reset();
         }
@@ -230,8 +226,12 @@ public:
 
             wil::com_ptr<IWICBitmap> bmp;
             if (FAILED(wic_->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppBGR, w * 4, static_cast<UINT>(bgrx_buf_.size()), bgrx_buf_.data(), &bmp))) continue;
+            std::optional<TargetSize> fixed_target;
+            if (mode_ == ResizeMode::KeepRatio && !out.frames.empty()) {
+                fixed_target = TargetSize{.width = out.frames[0].width, .height = out.frames[0].height};
+            }
             Frame f;
-            if (!resize(bmp.get(), w, h, orient, f)) continue;
+            if (!resize(bmp.get(), w, h, orient, f, video_size_, fixed_target)) continue;
             saw_frame = true;
             if (mean_luma(f.rgb) < 5.0) continue; // black frames (fades, intros) poison the average
             out.frames.push_back(std::move(f));
@@ -348,7 +348,7 @@ private:
                 wil::com_ptr<IWICBitmap> bmp;
                 if (SUCCEEDED(wic_->CreateBitmapFromMemory(cw, ch, GUID_WICPixelFormat32bppPBGRA, cw * 4, static_cast<UINT>(gif_canvas_.size()), gif_canvas_.data(), &bmp))) {
                     Frame f;
-                    if (resize(bmp.get(), cw, ch, WICBitmapTransformRotate0, f)) {
+                    if (resize(bmp.get(), cw, ch, WICBitmapTransformRotate0, f, video_size_)) {
                         lumas.push_back(mean_luma(f.rgb));
                         sampled.push_back(std::move(f));
                     }
@@ -380,6 +380,45 @@ private:
 
     /// SVG has no pixels of its own, so resvg rasterises it straight at the network input size.
     [[nodiscard]] std::optional<Decoded> vector_image(const std::wstring& path, std::wstring* reason = nullptr) const {
+        if (mode_ == ResizeMode::KeepRatio) {
+            std::string svg_err;
+            auto raster = svg::render(path, size_, size_, svg::Fit::Contain, svg::WHITE, &svg_err);
+            if (!raster) {
+                if (reason) *reason = svg_err.empty() ? L"SVG rasterization failed" : to_wide(svg_err);
+                return std::nullopt;
+            }
+            const uint32_t src_w = raster->src_width > 0 ? raster->src_width : raster->width;
+            const uint32_t src_h = raster->src_height > 0 ? raster->src_height : raster->height;
+            const TargetSize ts = keep_ratio_size(src_w, src_h, size_, grid_unit_);
+            if (ts.width == 0 || ts.height == 0) {
+                if (reason) *reason = L"Invalid SVG target dimensions";
+                return std::nullopt;
+            }
+            if (raster->width != ts.width || raster->height != ts.height) {
+                raster = svg::render(path, ts.width, ts.height, svg::Fit::Stretch, svg::WHITE, &svg_err);
+                if (!raster || raster->width != ts.width || raster->height != ts.height) {
+                    if (reason) *reason = svg_err.empty() ? L"SVG rasterization failed" : to_wide(svg_err);
+                    return std::nullopt;
+                }
+            }
+            Decoded out;
+            out.width = src_w;
+            out.height = src_h;
+            Frame f;
+            f.width = ts.width;
+            f.height = ts.height;
+            f.rgb.resize(static_cast<size_t>(ts.width) * ts.height * 3);
+            const std::span<const uint8_t> src = raster->rgba();
+            const size_t pixels = static_cast<size_t>(ts.width) * ts.height;
+            for (size_t i = 0; i < pixels; ++i) {
+                f.rgb[i * 3] = src[i * 4];
+                f.rgb[(i * 3) + 1] = src[(i * 4) + 1];
+                f.rgb[(i * 3) + 2] = src[(i * 4) + 2];
+            }
+            out.frames.push_back(std::move(f));
+            return out;
+        }
+
         const svg::Fit fit = mode_ == ResizeMode::Squash ? svg::Fit::Stretch
                            : mode_ == ResizeMode::Shortest ? svg::Fit::Cover : svg::Fit::Contain;
         std::string svg_err;
@@ -393,6 +432,8 @@ private:
         out.width = raster->src_width;
         out.height = raster->src_height;
         Frame f;
+        f.width = size_;
+        f.height = size_;
         f.rgb.assign(static_cast<size_t>(size_) * size_ * 3, 0);
         // Contain leaves the bitmap smaller than the input: centre it, like raster images in Longest mode
         const size_t x0 = (size_ - raster->width) / 2;
@@ -527,15 +568,23 @@ private:
     }
 
     /// Scales (with the JPEG DCT fast path when the source supports it), orients, converts to RGB and crops/pads.
-    bool resize(IWICBitmapSource* src, UINT w, UINT h, WICBitmapTransformOptions orient, Frame& out) {
+    bool resize(IWICBitmapSource* src, UINT w, UINT h, WICBitmapTransformOptions orient, Frame& out,
+                UINT target_size = 0, std::optional<TargetSize> fixed_target = std::nullopt) {
         const bool swapped = (static_cast<unsigned>(orient) & static_cast<unsigned>(WICBitmapTransformRotate90)) != 0;
-        const double ow = swapped ? h : w;
-        const double oh = swapped ? w : h;
-        const UINT S = size_;
+        const UINT ow_u = swapped ? h : w;
+        const UINT oh_u = swapped ? w : h;
+        const double ow = ow_u;
+        const double oh = oh_u;
+        const UINT S = target_size > 0 ? target_size : size_;
 
         UINT sw = S;
         UINT sh = S; // oriented scaled size
-        if (mode_ == ResizeMode::Shortest || mode_ == ResizeMode::Longest) {
+        if (mode_ == ResizeMode::KeepRatio) {
+            const TargetSize ts = fixed_target ? *fixed_target : keep_ratio_size(ow_u, oh_u, S, grid_unit_);
+            if (ts.width == 0 || ts.height == 0) return false;
+            sw = ts.width;
+            sh = ts.height;
+        } else if (mode_ == ResizeMode::Shortest || mode_ == ResizeMode::Longest) {
             const double scale = (mode_ == ResizeMode::Shortest) ? S / std::min(ow, oh) : S / std::max(ow, oh);
             sw = std::max(1u, static_cast<UINT>(std::lround(ow * scale)));
             sh = std::max(1u, static_cast<UINT>(std::lround(oh * scale)));
@@ -570,7 +619,17 @@ private:
             final_src = rot.get();
         }
 
+        if (mode_ == ResizeMode::KeepRatio) {
+            const UINT stride = sw * 3;
+            out.width = sw;
+            out.height = sh;
+            out.rgb.resize(static_cast<size_t>(stride) * sh);
+            return SUCCEEDED(final_src->CopyPixels(nullptr, stride, static_cast<UINT>(out.rgb.size()), out.rgb.data()));
+        }
+
         const UINT stride = S * 3;
+        out.width = S;
+        out.height = S;
         if (mode_ == ResizeMode::Longest) {
             out.rgb.assign(static_cast<size_t>(S) * S * 3, 0);
             const size_t x0 = (S - sw) / 2;
@@ -588,6 +647,8 @@ private:
 
     wil::com_ptr<IWICImagingFactory> wic_;
     uint32_t size_;
+    uint32_t video_size_;
+    uint32_t grid_unit_;
     ResizeMode mode_;
     std::vector<uint8_t> bgrx_buf_;
     std::vector<uint8_t> gif_canvas_;

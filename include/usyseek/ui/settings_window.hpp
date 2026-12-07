@@ -390,6 +390,9 @@ private:
         IdReloadThemes,
         IdBrowseModelDir,
         IdModelChip,
+        IdUseBuiltinModel,
+        IdDownloadBuiltinModel,
+        IdDownloadBuiltinDisabled,
         IdRefreshModels,
         IdUseDownloadedModel,
         IdDeleteModel,
@@ -445,12 +448,48 @@ private:
         torch_field_.set(to_wide(sh_.settings.torch_pip_args));
     }
 
+    struct BuiltinModel {
+        std::string_view name;
+        std::string_view repo;
+        std::wstring_view primary_weights;
+        std::wstring_view summary;
+    };
+    static constexpr std::array<BuiltinModel, 2> BUILTIN_MODELS = {{
+        {.name = "PE-Core-L-14-336",
+         .repo = "timm/PE-Core-L-14-336",
+         .primary_weights = L"open_clip_model.safetensors",
+         .summary = L"Perception Encoder (OpenCLIP) · 336 px · English · 8-frame video · timm/PE-Core-L-14-336",},
+        {.name = "Mistral-Multimodal-Embed-1B",
+         .repo = "mistralai/Mistral-Multimodal-Embed-1B",
+         .primary_weights = L"model.safetensors",
+         .summary = L"Mistral Dual-Encoder · original aspect ratio (448 px) · multilingual · 16-frame 3D video · mistralai/Mistral-Multimodal-Embed-1B",},
+    },};
+
+    [[nodiscard]] static const BuiltinModel* find_builtin_model(std::string_view name) noexcept {
+        for (const BuiltinModel& m : BUILTIN_MODELS) {
+            if (m.name == name) return &m;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] static std::string default_repo_for(std::string_view name) {
+        if (const BuiltinModel* m = find_builtin_model(name)) return std::string{m->repo};
+        return ulp::str::concat_strings("timm/", name);
+    }
+
     void scan_models() {
         models_.clear();
         const fs::path dir = to_wide(sh_.settings.model_dir);
+        std::error_code ec;
+        has_shared_tokenizer_ = fs::exists(dir / L"tokenizer.json", ec);
         downloaded_models_ = scan_downloaded_models(dir);
+        for (const BuiltinModel& b : BUILTIN_MODELS) {
+            models_.emplace_back(b.name);
+        }
         for (const auto& m : downloaded_models_) {
-            if (m.weights) models_.push_back(m.name);
+            if (m.weights && std::ranges::find(models_, m.name) == models_.end()) {
+                models_.push_back(m.name);
+            }
         }
         if (std::ranges::find(models_, sh_.settings.model_name) == models_.end()) {
             models_.insert(models_.begin(), sh_.settings.model_name);
@@ -484,7 +523,9 @@ private:
         now.weights = fs::exists(dir / weights_file, ec);
         now.weights_bytes = now.weights ? fs::file_size(dir / weights_file, ec) : 0;
         if (ec) now.weights_bytes = 0;
-        now.tokenizer = fs::exists(dir / ulp::str::concat_strings(name, L"-tokenizer.json"), ec) || fs::exists(dir / L"tokenizer.json", ec);
+        const bool allow_shared_tok = name != L"Mistral-Multimodal-Embed-1B";
+        now.tokenizer = fs::exists(dir / ulp::str::concat_strings(name, L"-tokenizer.json"), ec) ||
+                        (allow_shared_tok && fs::exists(dir / L"tokenizer.json", ec));
         now.onnx = fs::exists(dir / ulp::str::concat_strings(name, L"-text.onnx"), ec);
         const bool changed = now != model_files_;
         model_files_ = now;
@@ -805,6 +846,7 @@ private:
             case IdDeleteDbDisabled: return L"Stop indexing before deleting a database";
             case IdPruneMissingTagsDisabled: return prune_checking_ ? L"Checking files on disk…" : L"Stop indexing before pruning tags";
             case IdDeleteModelDisabled: return L"Stop indexing before deleting the active model";
+            case IdDownloadBuiltinDisabled: return L"Another model download is already in progress";
             case IdInstallUpdateDisabled: return L"Stop indexing before installing an update";
             case IdDismissNotif: return L"Dismiss notification";
             case IdOpenUpdateAbout: return L"Open About to download and install this update";
@@ -2073,7 +2115,7 @@ private:
             // Model name chips + custom field
             Flow chips{8.0f, 8.0f};
             flow_text(cv, chips, L"Model:", Font::SmallSemi, cv.theme().on_surface_variant, rw, 32.0f);
-            for (size_t i = 0; i < models_.size() && i < 3; ++i) {
+            for (size_t i = 0; i < models_.size() && i < 4; ++i) {
                 std::wstring wm = to_wide(models_[i]);
                 const bool on = models_[i] == sh_.settings.model_name;
                 const float bw = button_width(cv, wm, false, 0.0f);
@@ -2118,7 +2160,7 @@ private:
             const std::wstring enc_error = enc_state == TextEncoder::State::Failed ? sh_.engine.encoder().error() : std::wstring{};
             const float enc_error_h = enc_error.empty() ? 0.0f : error_row_height(cv, enc_error, rw);
 
-            const bool show_fetch = !mf.weights || !mf.tokenizer || model_job_.busy;
+            const bool show_fetch = !mf.weights || !mf.tokenizer || (model_job_.busy && model_job_target_ == sh_.settings.model_name);
             repo_field_.placeholder = to_wide(default_repo());
             FixedWString<32> fetch_label{L"Download Model"};
             if (model_job_.busy) {
@@ -2147,11 +2189,12 @@ private:
             const float fetch_note_h = fetch_note.empty() ? 0.0f : text_height(cv, fetch_note, Font::Caption, rw, 18.0f);
             const std::string custom_repo = to_utf8(trim(repo_field_.text));
             const std::string typed_model = to_utf8(trim(model_field_.text));
-            const bool model_warn = sh_.settings.model_name != "PE-Core-L-14-336" ||
-                (!typed_model.empty() && typed_model != "PE-Core-L-14-336") ||
-                (!custom_repo.empty() && custom_repo != "timm/PE-Core-L-14-336");
+            const std::string& effective_model = typed_model.empty() ? sh_.settings.model_name : typed_model;
+            const BuiltinModel* builtin = find_builtin_model(effective_model);
+            const bool model_warn = builtin == nullptr ||
+                (!custom_repo.empty() && custom_repo != builtin->repo);
             const std::wstring_view model_warn_text =
-                L"Only the default model (PE-Core-L-14-336) is fully tested. Other open_clip models or Hugging Face repos may have incompatible file layouts, tokenizers, or ONNX export issues.";
+                L"Only PE-Core-L-14-336 and Mistral-Multimodal-Embed-1B are fully tested. Other open_clip models or Hugging Face repos may have incompatible file layouts, tokenizers, or ONNX export issues.";
             const float model_warn_h = model_warn ? error_row_height(cv, model_warn_text, rw) : 0.0f;
 
             // Device & VRAM Batch size
@@ -2188,18 +2231,20 @@ private:
             compute.add_group(batch, rw, true);
 
             const bool batch_warn = sh_.settings.batch_size >= 128;
+            const bool auto_batch_matches_model = sh_.index_state.auto_batch > 0 &&
+                sh_.index_state.auto_batch_key.starts_with(ulp::str::concat_strings(sh_.settings.model_name, "|"));
             std::wstring batch_note;
             if (batch_warn) {
                 batch_note = L"High fixed batch sizes may exceed VRAM and trigger driver resets; OOM automatically halves the batch.";
             } else if (sh_.settings.batch_size == 0) {
-                batch_note = sh_.index_state.auto_batch > 0
+                batch_note = auto_batch_matches_model
                     ? ulp::str::concat_strings(L"Auto chose ", to_fixed_wstr(sh_.index_state.auto_batch), L" on the last run. Backs off automatically on out-of-memory.")
                     : L"Auto measures the fastest batch size on first index. Backs off automatically on out-of-memory.";
             } else {
                 batch_note = L"Auto probes free VRAM on startup and backs off automatically on out-of-memory.";
             }
             // The measured size is kept until the model or GPU changes; this forgets it so the next run measures again
-            const bool can_reset_batch = sh_.settings.batch_size == 0 && sh_.index_state.auto_batch > 0;
+            const bool can_reset_batch = sh_.settings.batch_size == 0 && auto_batch_matches_model;
             const float note_x = batch_warn ? 22.0f : 0.0f;
             Flow note{10.0f, 4.0f};
             flow_text(cv, note, batch_note, Font::Caption, batch_warn ? cv.theme().amber : cv.theme().outline, rw - note_x, 24.0f, true);
@@ -2264,6 +2309,147 @@ private:
             }
             note.draw(lx + note_x, note_y, rw - note_x);
             script.draw(lx, script_y, rw);
+            y = next_y;
+        }
+
+        // 2a. Supported Models Card (quick download / switch for officially tested models)
+        {
+            const float lx = x + 22.0f;
+            const float rw = w - 44.0f;
+            const CardHeader hd = make_header(
+                cv, rw, L"Supported Models", cv.theme().on_surface,
+                L"Officially supported embedding models — download or switch with one click");
+
+            const JobView job_v = view(model_job_);
+            const float use_w = button_width(cv, L"Use", false, 58.0f);
+            const float active_badge_w = cv.measure(L"Active", Font::Caption) + 18.0f;
+            const float dl_badge_w = cv.measure(L"Downloaded", Font::Caption) + 18.0f;
+
+            struct BuiltinRowState {
+                std::wstring title;
+                std::wstring subtitle;
+                FixedWString<32> dl_label;
+                bool active = false;
+                bool downloaded = false;
+                bool downloading_this = false;
+                bool download_disabled = false;
+                bool can_use = false;
+                float dl_w = 0.0f;
+                float y = 0.0f;
+                float h = 0.0f;
+                float title_w = 0.0f;
+                float title_h = 0.0f;
+                float sub_h = 0.0f;
+                float text_w = 0.0f;
+                float actions_w = 0.0f;
+                float badge_w = 0.0f;
+                bool beside = true;
+                bool badge_inline = true;
+            };
+            std::array<BuiltinRowState, BUILTIN_MODELS.size()> brows{};
+            float cy = y + 16.0f + hd.h + 10.0f;
+            for (size_t i = 0; i < BUILTIN_MODELS.size(); ++i) {
+                const BuiltinModel& b = BUILTIN_MODELS[i];
+                auto& row = brows[i];
+                row.title = to_wide(b.name);
+                row.subtitle = std::wstring{b.summary};
+                row.active = (sh_.settings.model_name == b.name);
+                const auto dm_it = std::ranges::find_if(downloaded_models_, [&](const ModelStorageInfo& m) { return m.name == b.name; });
+                const bool has_weights = dm_it != downloaded_models_.end() && dm_it->weights;
+                const bool allow_shared_tok = b.name != "Mistral-Multimodal-Embed-1B";
+                const bool has_tok = (dm_it != downloaded_models_.end() && dm_it->tokenizer) ||
+                                     (allow_shared_tok && has_shared_tokenizer_);
+                row.downloaded = has_weights && has_tok;
+                row.downloading_this = model_job_.busy && model_job_target_ == b.name;
+                row.download_disabled = model_job_.busy && !row.downloading_this;
+                row.can_use = !row.active && row.downloaded && !row.downloading_this;
+
+                const bool show_dl = !row.downloaded || row.downloading_this;
+                if (row.downloading_this) {
+                    if (job_v.total > 0) {
+                        row.dl_label.assign(L"Cancel  •  ");
+                        row.dl_label.append(to_fixed_wstr(job_v.done * 100 / job_v.total));
+                        row.dl_label.push_back(L'%');
+                    } else {
+                        row.dl_label.assign(L"Cancel");
+                    }
+                } else {
+                    row.dl_label.assign(L"Download");
+                }
+                row.dl_w = show_dl ? button_width(cv, row.dl_label, true, 108.0f) : 0.0f;
+                row.actions_w = (row.can_use ? use_w : 0.0f) + (row.can_use && show_dl ? 8.0f : 0.0f) + row.dl_w;
+                row.beside = row.actions_w == 0.0f || (rw - 24.0f - row.actions_w - 12.0f) >= 210.0f;
+                row.text_w = (row.beside && row.actions_w > 0.0f) ? (rw - 24.0f - row.actions_w - 12.0f) : (rw - 24.0f);
+                row.badge_w = row.active ? active_badge_w : (row.downloaded ? dl_badge_w : 0.0f);
+                const float title_nat_w = cv.measure(row.title, Font::BodySemi) + 2.0f;
+                row.badge_inline = row.badge_w > 0.0f && (title_nat_w + 8.0f + row.badge_w <= row.text_w);
+                row.title_w = row.badge_inline ? title_nat_w : row.text_w;
+                row.title_h = text_height(cv, row.title, Font::BodySemi, row.title_w, 20.0f);
+                row.sub_h = text_height(cv, row.subtitle, Font::Caption, row.text_w, 16.0f);
+                const float badge_extra = (row.badge_w > 0.0f && !row.badge_inline) ? 24.0f : 0.0f;
+                const float text_h = row.title_h + badge_extra + 2.0f + row.sub_h;
+                row.y = cy;
+                row.h = (row.beside || row.actions_w == 0.0f) ? std::max(52.0f, 16.0f + text_h) : (16.0f + text_h + 8.0f + 30.0f);
+                cy += row.h + 6.0f;
+            }
+
+            std::wstring builtin_log;
+            if (!job_v.log.empty() && find_builtin_model(model_job_target_) != nullptr &&
+                model_job_target_ != sh_.settings.model_name) {
+                builtin_log = job_v.log;
+                if (model_job_.busy && job_v.total > 0) {
+                    append_to(builtin_log, L"  ", format_size(job_v.done), L" / ", format_size(job_v.total));
+                }
+            }
+            const float builtin_log_y = cy;
+            const float builtin_log_h = builtin_log.empty() ? 0.0f : text_height(cv, builtin_log, Font::Caption, rw, 18.0f);
+            const float card_h = (builtin_log.empty() ? (cy - 6.0f) : (builtin_log_y + builtin_log_h)) + 16.0f - y;
+            const float next_y = card_begin(cv, x, y, w, card_h);
+
+            draw_header(cv, lx, y, rw, hd);
+            for (size_t i = 0; i < brows.size(); ++i) {
+                const auto& row = brows[i];
+                const D2D1_RECT_F ir = rect(lx, row.y, rw, row.h);
+                draw_well(cv, ir, 10.0f, row.active, row.active);
+
+                const float tx = ir.left + 12.0f;
+                const float ty = ir.top + 8.0f;
+                cv.text_wrap(row.title, rect(tx, ty, row.title_w, row.title_h), Font::BodySemi, cv.theme().on_surface);
+                float sub_y = ty + row.title_h + 2.0f;
+                if (row.badge_w > 0.0f) {
+                    const D2D1_RECT_F br = row.badge_inline
+                        ? rect(tx + row.title_w + 8.0f, ty + std::max(0.0f, (row.title_h - 18.0f) * 0.5f), row.badge_w, 18.0f)
+                        : rect(tx, ty + row.title_h + 3.0f, row.badge_w, 18.0f);
+                    if (!row.badge_inline) sub_y += 24.0f;
+                    const D2D1_COLOR_F bcol = row.active ? cv.theme().mint : cv.theme().primary;
+                    cv.fill_round(br, 9.0f, with_alpha(bcol, 0.16f));
+                    cv.text(row.active ? L"Active" : L"Downloaded", br, Font::Caption, bcol, Align::Center);
+                }
+                cv.text_wrap(row.subtitle, rect(tx, sub_y, row.text_w, row.sub_h), Font::Caption, cv.theme().on_surface_variant);
+
+                if (row.actions_w > 0.0f) {
+                    float bx = row.beside ? (ir.right - 12.0f - row.actions_w) : tx;
+                    const float by = row.beside ? (ir.top + ((row.h - 30.0f) * 0.5f)) : (ir.bottom - 38.0f);
+                    const int idx = static_cast<int>(i);
+                    if (row.can_use) {
+                        draw_button(cv, rect(bx, by, use_w, 30.0f), 0, L"Use", IdUseBuiltinModel, idx, 0);
+                        bx += use_w + 8.0f;
+                    }
+                    if (row.dl_w > 0.0f) {
+                        if (row.download_disabled) {
+                            draw_disabled_button(cv, rect(bx, by, row.dl_w, 30.0f), glyph::download, row.dl_label, IdDownloadBuiltinDisabled, idx);
+                        } else {
+                            draw_button(cv, rect(bx, by, row.dl_w, 30.0f),
+                                        row.downloading_this ? glyph::close : glyph::download,
+                                        row.dl_label, IdDownloadBuiltinModel, idx, row.downloading_this ? 2 : 1);
+                        }
+                    }
+                }
+            }
+            if (!builtin_log.empty()) {
+                cv.text_wrap(builtin_log, rect(lx, builtin_log_y, rw, builtin_log_h), Font::Caption,
+                             job_v.failed ? cv.theme().error : cv.theme().outline);
+            }
             y = next_y;
         }
 
@@ -2763,8 +2949,8 @@ private:
         });
     }
 
-    /// open_clip weights for the PE models live under timm/<model name>.
-    [[nodiscard]] std::string default_repo() const { return ulp::str::concat_strings("timm/", sh_.settings.model_name); }
+    /// Default Hugging Face repository for known models (PE models under timm/, Mistral under mistralai/).
+    [[nodiscard]] std::string default_repo() const { return default_repo_for(sh_.settings.model_name); }
 
     /// "owner/name", nothing that could change the URL it is pasted into.
     static bool valid_repo(std::string_view repo) noexcept {
@@ -2775,7 +2961,8 @@ private:
     }
 
     /// Fetches whatever the selected model is missing and stores it under the names the app looks for:
-    /// open_clip_model.safetensors -> <model>.safetensors, tokenizer.json -> <model>-tokenizer.json.
+    /// tokenizer.json -> <model>-tokenizer.json, optional config.json -> <model>-config.json,
+    /// and open_clip_model.safetensors / model.safetensors -> <model>.safetensors.
     void download_model(const std::stop_token& stop, const std::string& repo, const fs::path& dir, const std::string& name) {
         std::error_code ec;
         fs::create_directories(dir, ec);
@@ -2786,67 +2973,120 @@ private:
             return;
         }
         const std::wstring base = concat_wide(L"https://huggingface.co/", repo, L"/resolve/main/");
-        const std::wstring tok_name = concat_wide(name, L"-tokenizer.json");
-        const std::wstring weights_name = concat_wide(name, L".safetensors");
-        struct Item {
-            std::wstring remote;
-            fs::path local;
-            bool present;
-        };
-        const std::array<Item, 2> items = {{
-            {.remote = L"tokenizer.json", .local = dir / tok_name,
-             .present = fs::exists(dir / tok_name, ec) || fs::exists(dir / L"tokenizer.json", ec),},
-            {.remote = L"open_clip_model.safetensors", .local = dir / weights_name, .present = fs::exists(dir / weights_name, ec)},
-        },};
-        for (const Item& item : items) {
-            if (item.present) continue;
-            report(model_job_, concat_wide(L"Downloading ", item.remote, L" from ", repo, L"…"));
-            const http::Result r = http::download(ulp::str::concat_strings(base, item.remote), item.local,
+        const fs::path tok_local = dir / concat_wide(name, L"-tokenizer.json");
+        const fs::path cfg_local = dir / concat_wide(name, L"-config.json");
+        const fs::path weights_local = dir / concat_wide(name, L".safetensors");
+
+        const auto fetch_file = [&](std::wstring_view remote, const fs::path& local) -> http::Result {
+            report(model_job_, concat_wide(L"Downloading ", remote, L" from ", repo, L"…"));
+            const http::Result r = http::download(ulp::str::concat_strings(base, remote), local,
                                                   [this](uint64_t done, uint64_t total) { report_progress(model_job_, done, total); }, stop);
             report_progress(model_job_, 0, 0);
+            return r;
+        };
+        const auto fail_download = [&](std::wstring_view remote, const http::Result& r) {
             if (r.cancelled) {
                 report(model_job_, L"Download cancelled — it continues from where it stopped next time.");
                 return;
             }
+            const std::wstring msg = concat_wide(remote, L" from ", repo, L": ", r.error);
+            report(model_job_, msg, true);
+            notify_async("error", "Model", "Model download failed", to_utf8(msg), "model-download");
+        };
+
+        // 1. Tokenizer (required; always store per-model so different model families never collide)
+        if (!fs::exists(tok_local, ec)) {
+            const http::Result r = fetch_file(L"tokenizer.json", tok_local);
             if (!r.ok) {
-                const std::wstring msg = concat_wide(item.remote, L" from ", repo, L": ", r.error);
-                report(model_job_, msg, true);
-                notify_async("error", "Model", "Model download failed", to_utf8(msg), "model-download");
+                fail_download(L"tokenizer.json", r);
+                return;
+            }
+        }
+
+        // 2. Model config (optional — used to detect model_type such as mistral_contrastive)
+        if (!fs::exists(cfg_local, ec)) {
+            const http::Result r = fetch_file(L"config.json", cfg_local);
+            if (r.cancelled) {
+                fail_download(L"config.json", r);
+                return;
+            }
+            if (!r.ok && r.status != 404) {
+                // Clean up any partial file; non-404 errors on optional config shouldn't block open_clip models,
+                // unless this is a known HF-config model.
+                fs::remove(concat_wide(cfg_local, L".part"), ec);
+                if (const BuiltinModel* b = find_builtin_model(name); b && b->primary_weights == L"model.safetensors") {
+                    fail_download(L"config.json", r);
+                    return;
+                }
+            } else if (!r.ok) {
+                fs::remove(concat_wide(cfg_local, L".part"), ec);
+            }
+        }
+
+        // 3. Weights (try preferred filename first, fall back to the alternate HF safetensors name on 404)
+        if (!fs::exists(weights_local, ec)) {
+            bool prefer_model_safetensors = false;
+            if (const BuiltinModel* b = find_builtin_model(name)) {
+                prefer_model_safetensors = (b->primary_weights == L"model.safetensors");
+            }
+            if (!prefer_model_safetensors) {
+                if (const auto cfg_bytes = ulp::fs::read_as_bytes(cfg_local)) {
+                    prefer_model_safetensors = cfg_bytes->contains("mistral_contrastive");
+                }
+            }
+            const std::wstring_view primary = prefer_model_safetensors ? L"model.safetensors" : L"open_clip_model.safetensors";
+            const std::wstring_view fallback = prefer_model_safetensors ? L"open_clip_model.safetensors" : L"model.safetensors";
+
+            http::Result r = fetch_file(primary, weights_local);
+            if (!r.ok && !r.cancelled && r.status == 404) {
+                fs::remove(concat_wide(weights_local, L".part"), ec);
+                r = fetch_file(fallback, weights_local);
+                if (!r.ok) {
+                    fail_download(fallback, r);
+                    return;
+                }
+            } else if (!r.ok) {
+                fail_download(primary, r);
                 return;
             }
         }
         report(model_job_, concat_wide(L"Saved as ", name, L".safetensors and ", name, L"-tokenizer.json in ", dir));
     }
 
-    void start_model_download() {
+    void start_model_download_for(std::string repo, std::string name) {
         if (model_job_.busy) {
             model_job_.thread.request_stop();
             return;
         }
-        std::string repo = to_utf8(trim(repo_field_.text));
         // A pasted model page URL works too
         for (const std::string_view prefix : {"https://huggingface.co/", "http://huggingface.co/", "huggingface.co/"}) {
             if (repo.starts_with(prefix)) repo.erase(0, prefix.size());
         }
         while (repo.ends_with('/')) repo.pop_back();
-        if (repo.empty()) repo = default_repo();
+        if (repo.empty()) repo = default_repo_for(name);
         if (!valid_repo(repo)) {
             {
                 const std::scoped_lock lk{model_job_.m};
-                model_job_.log = L"Enter the repository as owner/name, for example timm/PE-Core-L-14-336";
+                model_job_.log = L"Enter the repository as owner/name, e.g. timm/PE-Core-L-14-336 or mistralai/Mistral-Multimodal-Embed-1B";
                 model_job_.failed = true;
             }
+            model_job_target_ = name;
             invalidate();
             return;
         }
+        model_job_target_ = name;
         run_job(model_job_,
-                [this, repo, dir = fs::path{to_wide(sh_.settings.model_dir)}, name = sh_.settings.model_name](const std::stop_token& stop) {
+                [this, repo = std::move(repo), dir = fs::path{to_wide(sh_.settings.model_dir)}, name = std::move(name)](const std::stop_token& stop) {
                     download_model(stop, repo, dir, name);
                 },
                 [this] {
                     scan_models();
                     sh_.engine.encoder().retry();
                 });
+    }
+
+    void start_model_download() {
+        start_model_download_for(to_utf8(trim(repo_field_.text)), sh_.settings.model_name);
     }
 
     bool exec_logged(const fs::path& exe, std::span<const std::wstring_view> args) {
@@ -3933,6 +4173,21 @@ private:
                     confirm_and_set_model(models_[idx]);
                 }
                 break;
+            case IdUseBuiltinModel:
+                if (idx >= 0 && std::cmp_less(idx, BUILTIN_MODELS.size())) {
+                    confirm_and_set_model(std::string{BUILTIN_MODELS[idx].name});
+                }
+                break;
+            case IdDownloadBuiltinModel:
+                if (idx >= 0 && std::cmp_less(idx, BUILTIN_MODELS.size())) {
+                    const BuiltinModel& b = BUILTIN_MODELS[idx];
+                    if (model_job_.busy) {
+                        if (model_job_target_ == b.name) model_job_.thread.request_stop();
+                    } else {
+                        start_model_download_for(std::string{b.repo}, std::string{b.name});
+                    }
+                }
+                break;
             case IdRefreshModels:
                 scan_models();
                 break;
@@ -4801,9 +5056,11 @@ private:
     bool last_db_ready_ = false;
     bool last_indexer_running_ = false;
     bool prune_checking_ = false;
+    bool has_shared_tokenizer_ = false;
     ModelFiles model_files_;
     VenvInfo venv_;
     std::wstring venv_pkgs_;
+    std::string model_job_target_;
 
     // Last: their threads are joined before anything above is destroyed
     Job venv_job_;

@@ -1134,10 +1134,27 @@ struct PyEmbedReq {
     uint64_t shm_bytes = 0;
     uint32_t frames = 0;
 };
+struct PyEmbedItem {
+    uint32_t frames = 1;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool video = false;
+};
+struct PyEmbedItemsReq {
+    std::string cmd = "embed";
+    std::string shm;
+    uint64_t shm_bytes = 0;
+    std::vector<PyEmbedItem> items;
+};
 struct PyLoadInfo {
     uint32_t size = 0;
+    uint32_t video_size = 0;
+    uint32_t video_frames = 8;
+    uint32_t grid_unit = 1;
     uint32_t dim = 0;
     std::string resize_mode;
+    bool variable_size = false;
+    bool native_video = false;
     std::string device;
     std::string backend;
     bool fallback_cpu = false;
@@ -1157,9 +1174,15 @@ namespace {
 
 struct PyVision {
     uint32_t size = 0;
+    uint32_t video_size = 0;
+    uint32_t video_frames = 8;
+    uint32_t grid_unit = 1;
     uint32_t dim = 0;
     uint32_t last_hint = 0;
+    bool variable_size = false;
+    bool native_video = false;
     media::ResizeMode mode = media::ResizeMode::Squash;
+    std::string resize_mode_str;
     std::wstring device;
 
     wil::unique_handle job;
@@ -1294,8 +1317,14 @@ struct PyVision {
 
         const PyResp r = call(PyLoadReq{.cfg = {.model_dir = settings.model_dir, .model_name = settings.model_name, .device = settings.device}});
         size = r.info.size;
+        video_size = r.info.video_size > 0 ? r.info.video_size : r.info.size;
+        video_frames = r.info.video_frames > 0 ? r.info.video_frames : 8u;
+        grid_unit = std::max(1u, r.info.grid_unit);
         dim = r.info.dim;
+        resize_mode_str = r.info.resize_mode;
         mode = media::parse_resize_mode(r.info.resize_mode);
+        variable_size = r.info.variable_size || mode == media::ResizeMode::KeepRatio;
+        native_video = r.info.native_video;
         overwrite_to(device, r.info.device, L" · ", r.info.backend);
         if (r.info.fallback_cpu) {
             push_notification_to_disk(
@@ -1317,14 +1346,13 @@ struct PyVision {
         return call(PyBenchmarkReq{.limit = limit}).batch;
     }
 
-    uint8_t* prepare_shm(size_t frames) {
-        const size_t in_bytes = frames * size * size * 3;
-        const size_t out_bytes = frames * dim * sizeof(float);
+    uint8_t* prepare_shm_bytes(size_t in_bytes, size_t out_rows) {
+        const size_t out_bytes = out_rows * dim * sizeof(float);
         const auto needed = std::max<size_t>({65536, in_bytes, out_bytes});
         if (needed > shm_bytes || !shm_view) {
             const size_t prev_bytes = shm_bytes;
             unmap_shm();
-            const size_t min_alloc = static_cast<size_t>(std::max<size_t>(frames, 128)) * size * size * 3;
+            const size_t min_alloc = static_cast<size_t>(std::max<size_t>(out_rows, 128)) * size * size * 3;
             const size_t alloc = std::max({needed, min_alloc, prev_bytes * 2});
             shm_name = ulp::str::concat_strings("Local\\usyseek.vision.shm.", to_fixed_str(GetCurrentProcessId()), ".", to_fixed_str(++shm_gen));
             shm.reset(CreateFileMappingA(
@@ -1342,11 +1370,25 @@ struct PyVision {
         return static_cast<uint8_t*>(shm_view);
     }
 
+    uint8_t* prepare_shm(size_t frames) {
+        return prepare_shm_bytes(frames * size * size * 3, frames);
+    }
+
     const float* embed(size_t frames) {
         const PyResp r = call(PyEmbedReq{
             .shm = shm_name,
             .shm_bytes = shm_bytes,
             .frames = static_cast<uint32_t>(frames),
+        });
+        last_hint = r.hint;
+        return static_cast<const float*>(shm_view);
+    }
+
+    const float* embed_items(std::vector<PyEmbedItem> items) {
+        const PyResp r = call(PyEmbedItemsReq{
+            .shm = shm_name,
+            .shm_bytes = shm_bytes,
+            .items = std::move(items),
         });
         last_hint = r.hint;
         return static_cast<const float*>(shm_view);
@@ -1461,7 +1503,7 @@ int export_text_only(const Settings& settings) {
     return static_cast<int>(code);
 }
 
-int run_indexer(Settings& settings) {
+int run_indexer(const Settings& settings) {
     auto& pr = runtime().progress;
     const std::string coll = settings.model_name;
     const Scope scope{settings};
@@ -1904,7 +1946,8 @@ int run_indexer(Settings& settings) {
     // --- Batch size
     uint32_t batch = settings.batch_size;
     const bool auto_batch = batch == 0;
-    const std::string auto_batch_key = concat_utf8(settings.model_name, "|", vision.device, "|", to_fixed_str(vision.size));
+    const std::string auto_batch_key = concat_utf8(
+        settings.model_name, "|", vision.device, "|", to_fixed_str(vision.size), "|", vision.resize_mode_str);
     if (auto_batch) {
         auto cached = load_json_file<IndexState>(state_path());
         if (cached.auto_batch > 0 && cached.auto_batch_key == auto_batch_key) {
@@ -1932,6 +1975,7 @@ int run_indexer(Settings& settings) {
 
     // --- Decode workers
     pr.phase(Phase::Embedding);
+    const uint32_t video_frames = settings.video_frames > 0 ? settings.video_frames : vision.video_frames;
     const uint32_t hw = std::max(2u, std::thread::hardware_concurrency());
     const uint32_t workers = settings.decode_threads ? settings.decode_threads : std::clamp(hw - 2, 2u, 16u);
     BoundedQueue<DecodedItem> queue{(static_cast<size_t>(batch) * 2) + workers};
@@ -1945,15 +1989,15 @@ int run_indexer(Settings& settings) {
         pool.emplace_back([&] {
             const ulp::win::COMWrapper<false> com{COINIT_MULTITHREADED};
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            media::Decoder dec{vision.size, vision.mode};
+            media::Decoder dec{vision.size, vision.mode, vision.grid_unit, vision.video_size};
             for (;;) {
                 const size_t i = next.fetch_add(1);
                 if (i >= todo.size() || stopping()) break;
                 const FileEntry& f = files[todo[i]];
                 DecodedItem item{.index = todo[i]};
                 try {
-                    item.data = f.kind == 0 ? dec.image(f.path, settings.video_frames, &item.reason)
-                                            : dec.video(f.path, settings.video_frames, &item.reason);
+                    item.data = f.kind == 0 ? dec.image(f.path, video_frames, &item.reason)
+                                            : dec.video(f.path, video_frames, &item.reason);
                 } catch (const std::exception& e) {
                     // Leave item.data empty so the file is counted as failed and remembered not to be retried.
                     item.data.reset();
@@ -2016,11 +2060,16 @@ int run_indexer(Settings& settings) {
     };
 
     const size_t frame_bytes = static_cast<size_t>(vision.size) * vision.size * 3;
+    const bool use_items_ipc = vision.variable_size || vision.native_video;
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t done_this_run = 0;
     uint64_t failed_this_run = 0;
     std::vector<DecodedItem> pending;
     pending.reserve(batch);
+    std::vector<PyEmbedItem> embed_items_req;
+    embed_items_req.reserve(batch);
+    std::vector<bool> item_single_row;
+    item_single_row.reserve(batch);
     std::vector<float> v;
 
     while (!stopping()) {
@@ -2053,16 +2102,45 @@ int run_indexer(Settings& settings) {
         }
 
         const float* rows = nullptr;
+        item_single_row.clear();
         try {
-            // Pack directly into shared memory
-            uint8_t* dst = vision.prepare_shm(frames);
-            for (const auto& it : pending) {
-                for (const auto& fr : it.data->frames) {
-                    std::memcpy(dst, fr.rgb.data(), frame_bytes);
-                    dst += frame_bytes;
+            if (use_items_ipc) {
+                embed_items_req.clear();
+                size_t total_in_bytes = 0;
+                size_t out_rows = 0;
+                for (const auto& it : pending) {
+                    const FileEntry& f = files[it.index];
+                    const auto& fr0 = it.data->frames[0];
+                    const bool is_vid = vision.native_video && (f.kind == 1 || it.data->frames.size() > 1);
+                    item_single_row.push_back(is_vid);
+                    embed_items_req.push_back({
+                        .frames = static_cast<uint32_t>(it.data->frames.size()),
+                        .width = fr0.width,
+                        .height = fr0.height,
+                        .video = is_vid,
+                    });
+                    for (const auto& fr : it.data->frames) total_in_bytes += fr.rgb.size();
+                    out_rows += is_vid ? 1u : it.data->frames.size();
                 }
+                uint8_t* dst = vision.prepare_shm_bytes(total_in_bytes, out_rows);
+                for (const auto& it : pending) {
+                    for (const auto& fr : it.data->frames) {
+                        std::memcpy(dst, fr.rgb.data(), fr.rgb.size());
+                        dst += fr.rgb.size();
+                    }
+                }
+                rows = vision.embed_items(embed_items_req);
+            } else {
+                // Pack directly into shared memory
+                uint8_t* dst = vision.prepare_shm(frames);
+                for (const auto& it : pending) {
+                    for (const auto& fr : it.data->frames) {
+                        std::memcpy(dst, fr.rgb.data(), frame_bytes);
+                        dst += frame_bytes;
+                    }
+                }
+                rows = vision.embed(frames);
             }
-            rows = vision.embed(frames);
             if (const uint32_t hint = vision.last_hint; hint > 0 && hint < batch) {
                 batch = hint;
                 pr.d.batch = batch;
@@ -2088,8 +2166,9 @@ int run_indexer(Settings& settings) {
 
         const size_t dim = vision.dim;
         size_t row = 0;
-        for (const auto& it : pending) {
-            const size_t n = it.data->frames.size();
+        for (size_t pi = 0; pi < pending.size(); ++pi) {
+            const auto& it = pending[pi];
+            const size_t n = (use_items_ipc && item_single_row[pi]) ? 1u : it.data->frames.size();
             v.assign(dim, 0.0f);
             for (size_t k = 0; k < n; ++k, ++row) {
                 for (size_t c = 0; c < dim; ++c) v[c] += rows[(row * dim) + c];
@@ -2225,7 +2304,7 @@ int wmain(int argc, wchar_t* const* argv) {
     if (!stop) stop.reset(CreateEventW(nullptr, TRUE, FALSE, INDEXER_STOP_EVENT));
     rt.stop = stop.get();
 
-    Settings settings = load_settings();
+    const Settings settings = load_settings();
     int code = 1;
     try {
         code = run_indexer(settings);

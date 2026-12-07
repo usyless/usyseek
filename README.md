@@ -104,9 +104,10 @@ To avoid the massive idle resource consumption common to AI and Electron-based d
 
 ### ⚡ Blazing Fast Indexing
 - **Voidtools Everything Integration**: Near-instantaneous filesystem crawling across whole PC drives (`C:\`, `D:\`, etc.) or selected directories.
-- **Multi-Threaded Hardware Decoding**: Concurrent WIC image decoding and Media Foundation video frame sampling.
+- **Multi-Threaded Hardware Decoding**: Concurrent WIC image decoding (including native aspect-ratio `keep_ratio` resizing for variable-resolution models) and Media Foundation video frame sampling.
 - **Vector Images**: SVG and SVGZ files are rendered with resvg (on white) for both embedding and thumbnails.
-- **Configurable Video Keyframes**: Extracts configurable representative frames across videos (default: 8 frames) for semantic video retrieval.
+- **Model-Aware Video Understanding**: Automatically uses each model's recommended frame count (`video_frames = 0` defaults to 8 frames for PE-Core / CLIP, and 16 frames routed through Mistral's native 4-layer 3D-RoPE temporal video encoder for `Mistral-Multimodal-Embed-1B`).
+- **Auto-Benchmarked VRAM Batching**: Automatically probes worst-case input VRAM usage and benchmarks optimal batch sizes per model and GPU, re-benchmarking when you switch models or GPUs and backing off automatically on OOM.
 - **Robust Exclusion Rules**: Pre-configured system rules (`C:\Windows`, `$Recycle.Bin`, `Program Files`, `AppData`) plus custom glob/path exclusions.
 
 ### ⚙️ Settings & Environment Management
@@ -116,8 +117,11 @@ To avoid the massive idle resource consumption common to AI and Electron-based d
 </p>
 
 - **Interactive Global Hotkey Recorder**: Easily rebind the spotlight shortcut (e.g. `Alt + Space`, `Ctrl + Shift + Space`) or disable it entirely.
-- **Models UI & Selection**: Dedicated Models UI supporting OpenCLIP and Perception Engine vision models (default: `PE-Core-L-14-336`). Automatically exports ONNX text towers for CPU search.
-- **One-Click Model Download**: Settings fetches the weights and tokenizer from Hugging Face (default repository `timm/<model name>`) and stores them as `<model>.safetensors` and `<model>-tokenizer.json` in the model folder. Downloads resume after an interruption, and a model added while the app is running is picked up without a restart.
+- **Supported AI Models**: Built-in support for two tested multimodal embedding families (with no extra Python dependencies beyond the standard install):
+  - **`PE-Core-L-14-336`** *(default)* — Perception Encoder (OpenCLIP), 336 px fixed-size vision tower, fast English search, 8-frame video averaging, FP32 ONNX text tower.
+  - **`Mistral-Multimodal-Embed-1B`** (*Clipstral*) — Mistral dual-encoder supporting **original aspect ratio** (`keep_ratio`, up to 448 px, 28 px patch grid), **multilingual** 131k-vocab text search, **native 16-frame 3D-RoPE spatio-temporal video encoding** (at 224 px), and a **blockwise 8-bit quantized (`MatMulNBits`) dynamic-sequence ONNX text tower** (~1 GB on disk/RAM, ~20 ms CPU search latency).
+  - Additional OpenCLIP models and custom Hugging Face repositories remain configurable via the custom model/repo fields.
+- **One-Click Model Download**: Settings displays both supported models with their status and one-click **Download** / **Use** buttons, fetching weights, tokenizer, and optional config from Hugging Face (`timm/PE-Core-L-14-336` or `mistralai/Mistral-Multimodal-Embed-1B`) into `<model>.safetensors`, `<model>-tokenizer.json`, and `<model>-config.json`. Text towers export automatically to `<model>-text.onnx` (with `<model>-text.json` metadata when needed) on first search or index. Downloads resume after an interruption, and models added while the app is running are picked up without a restart.
 - **Zero-Setup Portable Python**: System-wide Python is **not required**. `usyseek` can download and bootstrap a self-contained portable Python runtime (via NuGet, supporting 3.14, 3.13, 3.12, 3.11) with one click from Settings, or use an existing `.venv`.
 - **Thumbnail Fit**: Show image thumbnails cropped to fill the tile (default) or as the whole image, letterboxed.
 - **Hardware Acceleration**: Configure hardware acceleration (ROCm / CUDA / CPU) with custom PyTorch arguments directly within the UI.
@@ -140,7 +144,7 @@ To avoid the massive idle resource consumption common to AI and Electron-based d
 
 ## First Launch Guide
 
-1. **Download the AI Model**: Open **Settings** (from the tray icon or search pill) and click the download button to fetch the vision/text model weights and tokenizer.
+1. **Download an AI Model**: Open **Settings → Models & Compute** (from the tray icon or search pill) and download either supported model (**`PE-Core-L-14-336`** or **`Mistral-Multimodal-Embed-1B`**) with one click.
 2. **Download Portable Python**: In Settings, click to download the self-contained portable Python runtime (no system Python needed).
 3. **Select GPU Architecture & Variant**: Pick your GPU architecture (**AMD ROCm**, **NVIDIA CUDA**, or **CPU**), then select your specific GPU architecture / CUDA version (e.g., `gfx1030` or `cu126` / `cu130` / `cu132` / `cu134`) or model variant.
 4. **Download Python Packages**: Click to install the required Python packages (PyTorch, etc.) into the portable environment. Once complete, you're ready to start indexing!
@@ -208,8 +212,9 @@ build/bin/
 ├── usyseek_rust.dll         # Shared Rust bridge (qdrant-edge, tokenizers, resvg)
 ├── onnxruntime.dll          # ONNX Runtime (CPU)
 └── python/
-    ├── usyseek_vision.py    # PyTorch vision tower worker
-    └── requirements.txt     # Python dependencies
+    ├── usyseek_vision.py        # PyTorch vision/video worker & ONNX text exporter
+    ├── mistral_contrastive.py   # Self-contained Mistral-Multimodal-Embed-1B PyTorch backend
+    └── requirements.txt         # Python dependencies
 ```
 
 ---

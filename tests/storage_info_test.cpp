@@ -47,13 +47,17 @@ void write_bytes(const fs::path& p, size_t n) {
 void scans_and_deletes_downloaded_models() {
     const TempDir dir("models");
 
-    // Full model
+    // Full model (including optional config & text metadata sidecars)
     write_bytes(dir.path / "PE-Core-L-14-336.safetensors", 100);
+    write_bytes(dir.path / "PE-Core-L-14-336-config.json", 10);
     write_bytes(dir.path / "PE-Core-L-14-336-tokenizer.json", 20);
     write_bytes(dir.path / "PE-Core-L-14-336-text.onnx", 40);
+    write_bytes(dir.path / "PE-Core-L-14-336-text.json", 5);
 
     // Partial + orphaned ONNX model
     write_bytes(dir.path / "alpha-model-text.onnx", 15);
+    write_bytes(dir.path / "alpha-model-text.json", 4);
+    write_bytes(dir.path / "alpha-model-config.json", 6);
     write_bytes(dir.path / "alpha-model.safetensors.part", 50);
 
     // Shared tokenizer & unrelated file must be ignored
@@ -68,7 +72,7 @@ void scans_and_deletes_downloaded_models() {
                            .tokenizer = false,
                            .onnx = true,
                            .partial = true,
-                           .bytes = 65,
+                           .bytes = 75,
                        }));
     CHECK(models[1] == (ModelStorageInfo{
                            .name = "PE-Core-L-14-336",
@@ -76,16 +80,20 @@ void scans_and_deletes_downloaded_models() {
                            .tokenizer = true,
                            .onnx = true,
                            .partial = false,
-                           .bytes = 160,
+                           .bytes = 175,
                        }));
 
     std::string err;
     CHECK(!delete_downloaded_model(dir.path, "../escape", &err));
     CHECK(delete_downloaded_model(dir.path, "alpha-model", &err));
     CHECK(!fs::exists(dir.path / "alpha-model-text.onnx"));
+    CHECK(!fs::exists(dir.path / "alpha-model-text.json"));
+    CHECK(!fs::exists(dir.path / "alpha-model-config.json"));
     CHECK(!fs::exists(dir.path / "alpha-model.safetensors.part"));
     // Other model and shared tokenizer remain intact
     CHECK(fs::exists(dir.path / "PE-Core-L-14-336.safetensors"));
+    CHECK(fs::exists(dir.path / "PE-Core-L-14-336-config.json"));
+    CHECK(fs::exists(dir.path / "PE-Core-L-14-336-text.json"));
     CHECK(fs::exists(dir.path / "tokenizer.json"));
 }
 

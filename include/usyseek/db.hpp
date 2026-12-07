@@ -35,6 +35,7 @@ USY_RUST_API int32_t usy_qd_list_collections(UsyQdrant* q, UsyBuf* out);
 USY_RUST_API int32_t usy_qd_facet_tags(UsyQdrant* q, UsyStr name, uint64_t limit, UsyBuf* out);
 
 USY_RUST_API UsyTokenizer* usy_tok_load(UsyStr path, size_t context_length, UsyBuf* out);
+USY_RUST_API UsyTokenizer* usy_tok_load_ex(UsyStr path, size_t max_length, bool pad_to_max, UsyBuf* out);
 USY_RUST_API void usy_tok_free(UsyTokenizer* t);
 USY_RUST_API size_t usy_tok_encode(UsyTokenizer* t, UsyStr text, int64_t* ids);
 }
