@@ -56,6 +56,8 @@ public:
         cursor_hand_ = LoadCursorW(nullptr, IDC_HAND);
         cursor_ibeam_ = LoadCursorW(nullptr, IDC_IBEAM);
 
+        include_filter_field_.placeholder = L"Filter included folders…";
+        exclude_filter_field_.placeholder = L"Filter exclusions…";
         exclude_field_.placeholder = L"Pattern or path (e.g. *\\cache or D:\\Temp)";
         model_field_.placeholder = L"PE-Core-L-14-336";
         batch_field_.placeholder = L"Custom";
@@ -359,6 +361,8 @@ private:
         IdScopeCustom,
         IdAddInclude,
         IdRemoveInclude,
+        IdIncludeFilterField,
+        IdClearIncludeFilter,
         IdToggleImages,
         IdToggleVideos,
         IdMinKbStep,
@@ -368,6 +372,8 @@ private:
         IdAddExcludeFolder,
         IdAddExcludePattern,
         IdExcludeField,
+        IdExcludeFilterField,
+        IdClearExcludeFilter,
         IdRemoveExclude,
         IdLockedExclude,
         // Tab 2
@@ -814,6 +820,11 @@ private:
         cv.pop_clip();
 
         const float ms = max_scroll();
+        if (scroll_ > ms) {
+            scroll_ = ms;
+            target_scroll_ = std::min(target_scroll_, ms);
+            invalidate();
+        }
         if (ms > 0.0f) {
             const float track_h = height(view) - 8.0f;
             const float thumb_h = std::max(28.0f, track_h * height(view) / content_h_);
@@ -1674,16 +1685,24 @@ private:
                 draw_button(cv, r, glyph::add, L"Add Directory", IdAddInclude);
             });
 
+            const bool show_include_filter = inc_n > 0 || !include_filter_field_.text.empty();
+            const std::wstring include_query = trim(include_filter_field_.text);
             const wchar_t* empty_msg = L"No folders added yet — click Add Directory to choose folders to scan";
-            const float empty_h = std::max(34.0f, 14.0f + cv.measure_height(empty_msg, Font::Small, rw - 24.0f));
-            std::vector<std::wstring> include_paths;
-            std::vector<float> include_y;
-            std::vector<float> include_h;
+            const wchar_t* no_match_msg = L"No included folders match the filter";
+            const float empty_h = std::max(34.0f, 14.0f + cv.measure_height(inc_n == 0 ? empty_msg : no_match_msg, Font::Small, rw - 24.0f));
+            struct IncludeRow {
+                std::wstring path;
+                int index;
+                float y;
+                float h;
+            };
+            std::vector<IncludeRow> include_rows;
 
             float cy = y + 16.0f + hd.h + 10.0f;
             const float radios_y = cy;
             cy += radio_flow.height(rw) + 12.0f;
             const float include_head_y = cy;
+            float include_filter_y = 0.0f;
             float empty_y = 0.0f;
             float include_error_y = 0.0f;
             float include_error_h = 0.0f;
@@ -1694,18 +1713,21 @@ private:
                     include_error_h = error_row_height(cv, include_error_, rw);
                     cy += include_error_h + 8.0f;
                 }
-                if (inc_n == 0) {
+                if (show_include_filter) {
+                    include_filter_y = cy;
+                    cy += 32.0f + 8.0f;
+                }
+                include_rows.reserve(inc_n);
+                for (size_t i = 0; i < inc_n; ++i) {
+                    std::wstring p = to_wide(sh_.settings.include_dirs[i]);
+                    if (!matches_path_filter(p, include_query)) continue;
+                    const float rh = mono_row_height(cv, p, rw - 72.0f, 34.0f);
+                    include_rows.emplace_back(std::move(p), static_cast<int>(i), cy, rh);
+                    cy += rh + 4.0f;
+                }
+                if (include_rows.empty()) {
                     empty_y = cy;
                     cy += empty_h + 4.0f;
-                }
-                include_paths.reserve(inc_n);
-                include_y.reserve(inc_n);
-                include_h.reserve(inc_n);
-                for (size_t i = 0; i < inc_n; ++i) {
-                    include_paths.push_back(to_wide(sh_.settings.include_dirs[i]));
-                    include_y.push_back(cy);
-                    include_h.push_back(mono_row_height(cv, include_paths.back(), rw - 72.0f, 34.0f));
-                    cy += include_h.back() + 4.0f;
                 }
                 cy += 8.0f;
             }
@@ -1768,17 +1790,21 @@ private:
                 if (!include_error_.empty()) {
                     draw_error_row(cv, include_error_, lx, include_error_y, rw, include_error_h);
                 }
-                if (inc_n == 0) {
+                if (show_include_filter) {
+                    draw_filter_box(cv, rect(lx, include_filter_y, rw, 32.0f), include_filter_field_,
+                                    IdIncludeFilterField, IdClearIncludeFilter, include_rows.size(), inc_n);
+                }
+                if (include_rows.empty()) {
                     const D2D1_RECT_F er = rect(lx, empty_y, rw, empty_h);
                     draw_well(cv, er, 8.0f);
-                    text_middle(cv, empty_msg, inset(er, 12.0f, 0.0f), Font::Small, cv.theme().outline);
+                    text_middle(cv, inc_n == 0 ? empty_msg : no_match_msg, inset(er, 12.0f, 0.0f), Font::Small, cv.theme().outline);
                 }
-                for (size_t i = 0; i < inc_n; ++i) {
-                    const D2D1_RECT_F ir = rect(lx, include_y[i], rw, include_h[i]);
+                for (const IncludeRow& row : include_rows) {
+                    const D2D1_RECT_F ir = rect(lx, row.y, rw, row.h);
                     draw_well(cv, ir, 8.0f);
-                    cv.icon(glyph::folder, rect(ir.left + 8.0f, ir.top, 22.0f, include_h[i]), cv.theme().primary, Font::IconSmall);
-                    text_middle(cv, include_paths[i], rect(ir.left + 34.0f, ir.top, rw - 72.0f, include_h[i]), Font::MonoSmall, cv.theme().on_surface);
-                    draw_button(cv, rect(ir.right - 32.0f, ir.top + ((include_h[i] - 28.0f) * 0.5f), 28.0f, 28.0f), glyph::remove, L"", IdRemoveInclude, static_cast<int>(i), 3);
+                    cv.icon(glyph::folder, rect(ir.left + 8.0f, ir.top, 22.0f, row.h), cv.theme().primary, Font::IconSmall);
+                    text_middle(cv, row.path, rect(ir.left + 34.0f, ir.top, rw - 72.0f, row.h), Font::MonoSmall, cv.theme().on_surface);
+                    draw_button(cv, rect(ir.right - 32.0f, ir.top + ((row.h - 28.0f) * 0.5f), 28.0f, 28.0f), glyph::remove, L"", IdRemoveInclude, row.index, 3);
                 }
             }
 
@@ -1819,13 +1845,18 @@ private:
                 float y;
                 float h;
             };
+            const size_t total_excludes = locked.size() + sh_.settings.exclude_dirs.size();
+            const std::wstring exclude_query = trim(exclude_filter_field_.text);
+            const bool show_exclude_filter = total_excludes > 0 || !exclude_filter_field_.text.empty();
             std::vector<ExcludeRow> rows;
-            rows.reserve(locked.size() + sh_.settings.exclude_dirs.size());
+            rows.reserve(total_excludes);
             for (const auto& sys : locked) {
+                if (!matches_path_filter(sys, exclude_query)) continue;
                 rows.emplace_back(sys, L"System", true, 0, 0.0f, 0.0f);
             }
             for (size_t i = 0; i < sh_.settings.exclude_dirs.size(); ++i) {
                 std::wstring wex = to_wide(sh_.settings.exclude_dirs[i]);
+                if (!matches_path_filter(wex, exclude_query)) continue;
                 const bool is_pat = wex.contains(L'*') || wex.size() < 2 || wex[1] != L':';
                 rows.emplace_back(std::move(wex), is_pat ? L"Pattern" : L"Folder", false, static_cast<int>(i), 0.0f, 0.0f);
             }
@@ -1835,12 +1866,22 @@ private:
             const float error_y = input_y + input_h + 4.0f;
             const float error_h = show_exclude_error ? error_row_height(cv, exclude_error_, rw) : 0.0f;
             float cy = input_y + input_h + 10.0f + (show_exclude_error ? error_h + 2.0f : 0.0f);
+            const float exclude_filter_y = cy;
+            if (show_exclude_filter) {
+                cy += 32.0f + 8.0f;
+            }
+            const wchar_t* no_exclude_match_msg = L"No excluded directories or patterns match the filter";
+            const float no_exclude_match_h = std::max(32.0f, 14.0f + cv.measure_height(no_exclude_match_msg, Font::Small, rw - 24.0f));
+            const float no_exclude_match_y = cy;
+            if (rows.empty() && !exclude_query.empty()) {
+                cy += no_exclude_match_h + 4.0f;
+            }
             for (ExcludeRow& row : rows) {
                 row.y = cy;
                 row.h = mono_row_height(cv, row.text, rw - 120.0f, 32.0f);
                 cy += row.h + 4.0f;
             }
-            const float h = (rows.empty() ? cy : cy - 4.0f) + 16.0f - y;
+            const float h = (rows.empty() && exclude_query.empty() ? cy : cy - 4.0f) + 16.0f - y;
             const float next_y = card_begin(cv, x, y, w, h);
 
             const D2D1_RECT_F side = draw_header(cv, lx, y, rw, hd);
@@ -1849,6 +1890,15 @@ private:
             input.draw(lx, input_y, rw);
             if (show_exclude_error) {
                 draw_error_row(cv, exclude_error_, lx, error_y, rw, error_h);
+            }
+            if (show_exclude_filter) {
+                draw_filter_box(cv, rect(lx, exclude_filter_y, rw, 32.0f), exclude_filter_field_,
+                                IdExcludeFilterField, IdClearExcludeFilter, rows.size(), total_excludes);
+            }
+            if (rows.empty() && !exclude_query.empty()) {
+                const D2D1_RECT_F er = rect(lx, no_exclude_match_y, rw, no_exclude_match_h);
+                draw_well(cv, er, 8.0f);
+                text_middle(cv, no_exclude_match_msg, inset(er, 12.0f, 0.0f), Font::Small, cv.theme().outline);
             }
 
             for (const ExcludeRow& row : rows) {
@@ -3345,10 +3395,54 @@ private:
         return std::max(0.0f, content_h_ - view_height());
     }
 
-    [[nodiscard]] static std::pair<int, int> visual_hover(int id, int idx) noexcept {
+    [[nodiscard]] static bool matches_path_filter(std::wstring_view haystack, std::wstring_view needle) noexcept {
+        if (needle.empty()) return true;
+        const auto norm = [](wchar_t c) noexcept -> wchar_t {
+            if (c == L'/') return L'\\';
+            return static_cast<wchar_t>(std::towlower(static_cast<wint_t>(c)));
+        };
+        const auto it = std::ranges::search(haystack, needle, [&](wchar_t a, wchar_t b) noexcept {
+            return norm(a) == norm(b);
+        });
+        return !it.empty();
+    }
+
+    void draw_filter_box(Canvas& cv, D2D1_RECT_F r, TextField& field, int field_id, int clear_id,
+                         size_t matched, size_t total) const {
+        draw_well(cv, r, 8.0f, true, active_field_ == &field);
+        const float h = r.bottom - r.top;
+        const bool has_text = !field.text.empty();
+        cv.icon(glyph::search, rect(r.left + 8.0f, r.top, 20.0f, h),
+                has_text || active_field_ == &field ? cv.theme().primary : cv.theme().outline, Font::IconSmall);
+        float right_pad = 10.0f;
+        if (has_text) {
+            FixedWString<48> count_txt;
+            count_txt.assign(format_count(matched));
+            count_txt.append(L" / ");
+            count_txt.append(format_count(total));
+            const float cw = cv.measure(count_txt, Font::Caption) + 8.0f;
+            const D2D1_RECT_F cr = rect(r.right - 28.0f - cw, r.top, cw, h);
+            cv.text(count_txt, cr, Font::Caption, matched == 0 ? cv.theme().amber : cv.theme().outline, Align::Right);
+            const D2D1_RECT_F xr = rect(r.right - 28.0f, r.top + ((h - 24.0f) * 0.5f), 24.0f, 24.0f);
+            const float ha = hover_alpha(clear_id, 0);
+            if (ha > 0.002f) {
+                cv.fill_round(xr, offset_radius(cv.theme().button_radius, -2.0f), with_alpha(cv.theme().on_surface, 0.10f * ha));
+            }
+            cv.icon(glyph::close, xr, lerp_color(cv.theme().outline, cv.theme().on_surface, ha), Font::IconSmall);
+            cv.hit(xr, clear_id);
+            right_pad = 30.0f + cw;
+        }
+        const D2D1_RECT_F tr = D2D1::RectF(r.left + 30.0f, r.top + 2.0f, std::max(r.left + 32.0f, r.right - right_pad), r.bottom - 2.0f);
+        field.draw(cv, tr, Font::Mono, cv.theme().on_surface, cv.theme().outline);
+        const D2D1_RECT_F hit_r = has_text ? D2D1::RectF(r.left, r.top, r.right - 28.0f, r.bottom) : r;
+        cv.hit(hit_r, field_id);
+    }
+
+    [[nodiscard]] static bool is_text_field_id(int id) noexcept {
         switch (id) {
+            case IdIncludeFilterField:
             case IdExcludeField:
-            case IdLockedExclude:
+            case IdExcludeFilterField:
             case IdModelField:
             case IdRepoField:
             case IdBatchField:
@@ -3357,9 +3451,14 @@ private:
             case IdArchField:
             case IdCudaField:
             case IdTorchField:
-            case IdPyVerField: return {IdNone, 0};
-            default: return {id, idx};
+            case IdPyVerField: return true;
+            default: return false;
         }
+    }
+
+    [[nodiscard]] static std::pair<int, int> visual_hover(int id, int idx) noexcept {
+        if (is_text_field_id(id) || id == IdLockedExclude) return {IdNone, 0};
+        return {id, idx};
     }
 
     [[nodiscard]] static bool rect_equal(D2D1_RECT_F a, D2D1_RECT_F b) noexcept {
@@ -3673,7 +3772,7 @@ private:
         const int idx = h ? h->index : 0;
         const bool shift = GetKeyState(VK_SHIFT) < 0;
 
-        if (active_field_ && id != IdExcludeField && id != IdModelField && id != IdRepoField && id != IdBatchField && id != IdStaleNotifyField && id != IdStaleRepeatField && id != IdArchField && id != IdCudaField && id != IdTorchField && id != IdPyVerField) {
+        if (active_field_ && !is_text_field_id(id)) {
             commit_fields();
             active_field_->focused = false;
             active_field_ = nullptr;
@@ -4018,7 +4117,11 @@ private:
                 if (auto dir = pick_path(true)) add_exclude(dir->wstring());
                 break;
             case IdAddExcludePattern: add_exclude_from_field(); break;
+            case IdIncludeFilterField: focus_field(include_filter_field_); break;
+            case IdClearIncludeFilter: include_filter_field_.set(L""); break;
             case IdExcludeField: focus_field(exclude_field_); break;
+            case IdExcludeFilterField: focus_field(exclude_filter_field_); break;
+            case IdClearExcludeFilter: exclude_filter_field_.set(L""); break;
             case IdRemoveExclude:
                 if (idx >= 0 && std::cmp_less(idx, sh_.settings.exclude_dirs.size())) {
                     sh_.settings.exclude_dirs.erase(sh_.settings.exclude_dirs.begin() + idx);
@@ -4423,7 +4526,7 @@ private:
             if (vk == VK_RETURN) {
                 if (active_field_ == &exclude_field_) {
                     add_exclude_from_field();
-                } else {
+                } else if (active_field_ != &include_filter_field_ && active_field_ != &exclude_filter_field_) {
                     commit_fields();
                 }
                 active_field_->focused = false;
@@ -4433,7 +4536,11 @@ private:
                 return;
             }
             if (vk == VK_ESCAPE) {
-                sync_fields();
+                if (active_field_ == &include_filter_field_ || active_field_ == &exclude_filter_field_) {
+                    active_field_->set(L"");
+                } else {
+                    sync_fields();
+                }
                 active_field_->focused = false;
                 active_field_ = nullptr;
                 sync_caret_timer(false);
@@ -4751,7 +4858,7 @@ private:
                     ScreenToClient(hwnd_, &pt);
                     const Hit* h = hit_test(hits_, {.x = static_cast<float>(pt.x) / target_.scale(), .y = static_cast<float>(pt.y) / target_.scale()});
                     const int id = h ? h->id : 0;
-                    const bool ibeam = id == IdExcludeField || id == IdModelField || id == IdRepoField || id == IdBatchField || id == IdStaleNotifyField || id == IdStaleRepeatField || id == IdArchField || id == IdCudaField || id == IdTorchField || id == IdPyVerField;
+                    const bool ibeam = is_text_field_id(id);
                     SetCursor(ibeam ? cursor_ibeam_ : (id && id != IdLockedExclude ? cursor_hand_ : cursor_arrow_));
                     return TRUE;
                 }
@@ -5029,7 +5136,9 @@ private:
     float drag_y_ = 0.0f, drag_scroll_start_ = 0.0f;
     D2D1_RECT_F scroll_thumb_{};
 
+    TextField include_filter_field_;
     TextField exclude_field_;
+    TextField exclude_filter_field_;
     std::wstring include_error_;
     std::wstring exclude_error_;
     std::wstring exclude_error_for_text_;
