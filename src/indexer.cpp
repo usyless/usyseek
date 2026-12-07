@@ -1890,12 +1890,13 @@ int run_indexer(const Settings& settings) {
         }
         failures.save();
         finish_db(!stopping());
-        auto st = load_json_file<IndexState>(state_path());
-        st.last_index_unix = unix_now();
-        st.last_index_found = files.size();
-        st.last_index_embedded = pr.d.embedded;
-        st.last_error = export_err;
-        if (!save_json_file(state_path(), st)) {
+        const bool saved = update_index_state(settings.model_name, [&](IndexState& st) {
+            st.last_index_unix = unix_now();
+            st.last_index_found = files.size();
+            st.last_index_embedded = pr.d.embedded;
+            st.last_error = export_err;
+        });
+        if (!saved) {
             push_notification_to_disk("warning", "Indexer", "Failed to save state.json",
                 win32_error_utf8(), "indexer-save-state");
         }
@@ -1949,7 +1950,7 @@ int run_indexer(const Settings& settings) {
     const std::string auto_batch_key = concat_utf8(
         settings.model_name, "|", vision.device, "|", to_fixed_str(vision.size), "|", vision.resize_mode_str);
     if (auto_batch) {
-        auto cached = load_json_file<IndexState>(state_path());
+        const auto cached = load_index_state(settings.model_name);
         if (cached.auto_batch > 0 && cached.auto_batch_key == auto_batch_key) {
             batch = cached.auto_batch;
         } else {
@@ -1961,9 +1962,11 @@ int run_indexer(const Settings& settings) {
                     ulp::str::concat_strings("Using fallback batch size 16: ", e.what()), "indexer-autobatch");
                 batch = 16;
             }
-            cached.auto_batch = batch;
-            cached.auto_batch_key = auto_batch_key;
-            if (!save_json_file(state_path(), cached)) {
+            const bool saved = update_index_state(settings.model_name, [&](IndexState& st) {
+                st.auto_batch = batch;
+                st.auto_batch_key = auto_batch_key;
+            });
+            if (!saved) {
                 push_notification_to_disk("warning", "Indexer", "Failed to save state.json",
                     win32_error_utf8(), "indexer-save-state");
             }
@@ -2223,13 +2226,14 @@ int run_indexer(const Settings& settings) {
         }
     }
 
-    auto st = load_json_file<IndexState>(state_path());
-    st.last_index_unix = unix_now();
-    st.last_index_found = files.size();
-    st.last_index_embedded = pr.d.embedded;
-    st.last_error.clear();
-    if (auto_batch && batch < st.auto_batch) st.auto_batch = batch;
-    if (!save_json_file(state_path(), st)) {
+    const bool saved = update_index_state(settings.model_name, [&](IndexState& st) {
+        st.last_index_unix = unix_now();
+        st.last_index_found = files.size();
+        st.last_index_embedded = pr.d.embedded;
+        st.last_error.clear();
+        if (auto_batch && batch < st.auto_batch) st.auto_batch = batch;
+    });
+    if (!saved) {
         push_notification_to_disk("warning", "Indexer", "Failed to save state.json",
             win32_error_utf8(), "indexer-save-state");
     }
@@ -2315,9 +2319,10 @@ int wmain(int argc, wchar_t* const* argv) {
         const std::string err_utf8 = to_utf8(rt.progress.d.message.data());
         push_notification_to_disk("error", "Indexer", "Indexing failed",
             err_utf8.empty() ? std::string{"Indexer stopped with an error."} : err_utf8, "indexer-error");
-        auto st = load_json_file<IndexState>(state_path());
-        st.last_error = err_utf8;
-        if (!save_json_file(state_path(), st)) {
+        const bool saved = update_index_state(settings.model_name, [&](IndexState& st) {
+            st.last_error = err_utf8;
+        });
+        if (!saved) {
             push_notification_to_disk("warning", "Indexer", "Failed to save state.json",
                 win32_error_utf8(), "indexer-save-state");
         }

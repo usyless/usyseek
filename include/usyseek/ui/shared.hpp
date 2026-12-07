@@ -183,7 +183,7 @@ struct Shared {
         const bool failed_changed = indexer_running && indexer.failed != prev_failed;
         if (force || finished || failed_changed || !polled_once_) {
             polled_once_ = true;
-            index_state = load_json_file<IndexState>(state_path());
+            index_state = load_index_state(settings.model_name);
             failed_files = load_failed_files(settings.model_name);
         }
         const bool notifs_changed = reload_notifications(force);

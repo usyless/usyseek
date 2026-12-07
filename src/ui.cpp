@@ -306,6 +306,8 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
                       ulp::str::concat_strings("Could not load the Qdrant Edge index for '", coll, "' (", err,
                       "), so it was cleared. Please run indexing again to rebuild embeddings. Your manual tags are preserved."),
                       "db-cleared");
+            (void)erase_index_state(coll);
+            sh.poll_indexer(true);
             sh.refresh_tags();
             if (sh.db_changed) sh.db_changed();
             if (sh.redraw_all) sh.redraw_all();
@@ -359,6 +361,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
     };
     sh.settings_changed = [&] {
         sh.engine.encoder().load_async(to_wide(sh.settings.model_dir), sh.settings.model_name);
+        sh.poll_indexer(true);
         sh.refresh_tags();
         sh.redraw_all();
     };

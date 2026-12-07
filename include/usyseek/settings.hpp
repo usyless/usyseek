@@ -5,7 +5,10 @@
 #include "startup_logic.hpp"
 
 #include <charconv>
+#include <functional>
+#include <map>
 #include <memory>
+#include <utility>
 
 #include <glaze/glaze.hpp>
 
@@ -69,7 +72,7 @@ struct Settings {
     bool auto_check_updates = true;
 };
 
-/// Written by the indexer only.
+/// Per-model indexer state (written by the indexer only).
 struct IndexState {
     int64_t last_index_unix = 0;
     uint64_t last_index_found = 0;
@@ -79,18 +82,28 @@ struct IndexState {
     std::string auto_batch_key;
 };
 
+struct IndexStateStore {
+    std::map<std::string, IndexState, std::less<>> models;
+};
+
 inline constexpr auto JSON_READ = glz::opts{.error_on_unknown_keys = false};
 inline constexpr auto JSON_WRITE = glz::opts{.prettify = true};
 
 template <typename T>
-inline T load_json_file(const fs::path& p, bool* parse_ok = nullptr) {
-    T value{};
-    if (parse_ok) *parse_ok = true;
+inline bool load_json_into(const fs::path& p, T& value) {
     if (auto bytes = ulp::fs::read_as_bytes(p)) {
         thread_local glz::context ctx{};
         const auto err = glz::read<JSON_READ>(value, *bytes, ctx);
-        if (err && parse_ok) *parse_ok = false;
+        return !err;
     }
+    return true;
+}
+
+template <typename T>
+inline T load_json_file(const fs::path& p, bool* parse_ok = nullptr) {
+    T value{};
+    const bool ok = load_json_into(p, value);
+    if (parse_ok) *parse_ok = ok;
     return value;
 }
 
@@ -106,6 +119,75 @@ inline bool save_json_file(const fs::path& p, const T& value) {
     out.clear();
     if (glz::write<JSON_WRITE>(value, out, ctx)) return false;
     return write_file_atomic(p, std::string_view{out});
+}
+
+namespace detail {
+struct IndexStateFileRaw {
+    std::map<std::string, IndexState, std::less<>> models;
+    // Legacy top-level fields from pre-per-model state.json (read-only migration fallback).
+    int64_t last_index_unix = 0;
+    uint64_t last_index_found = 0;
+    std::optional<uint64_t> last_index_embedded;
+    std::string last_error;
+    uint32_t auto_batch = 0;
+    std::string auto_batch_key;
+};
+} // namespace detail
+
+inline void load_index_state_store(IndexStateStore& store, const fs::path& p = state_path()) {
+    detail::IndexStateFileRaw raw;
+    (void)load_json_into(p, raw);
+    store.models = std::move(raw.models);
+    if (store.models.empty() &&
+        (raw.last_index_unix > 0 || raw.last_index_found > 0 || raw.last_index_embedded.has_value() ||
+         !raw.last_error.empty() || raw.auto_batch > 0)) {
+        std::string legacy_model;
+        if (!raw.auto_batch_key.empty()) {
+            const auto sep = raw.auto_batch_key.find('|');
+            legacy_model = raw.auto_batch_key.substr(0, sep);
+        }
+        if (legacy_model.empty()) {
+            legacy_model = "PE-Core-L-14-336";
+        }
+        store.models.emplace(std::move(legacy_model), IndexState{
+            .last_index_unix = raw.last_index_unix,
+            .last_index_found = raw.last_index_found,
+            .last_index_embedded = raw.last_index_embedded,
+            .last_error = std::move(raw.last_error),
+            .auto_batch = raw.auto_batch,
+            .auto_batch_key = std::move(raw.auto_batch_key),
+        });
+    }
+}
+
+[[nodiscard]] inline IndexState load_index_state(std::string_view model_name, const fs::path& p = state_path()) {
+    IndexStateStore store;
+    load_index_state_store(store, p);
+    if (const auto it = store.models.find(model_name); it != store.models.end()) {
+        return it->second;
+    }
+    return {};
+}
+
+template <typename Fn>
+inline bool update_index_state(std::string_view model_name, Fn&& fn, const fs::path& p = state_path()) {
+    IndexStateStore store;
+    load_index_state_store(store, p);
+    auto it = store.models.find(model_name);
+    if (it == store.models.end()) {
+        it = store.models.emplace(std::string{model_name}, IndexState{}).first;
+    }
+    std::forward<Fn>(fn)(it->second);
+    return save_json_file(p, store);
+}
+
+inline bool erase_index_state(std::string_view model_name, const fs::path& p = state_path()) {
+    IndexStateStore store;
+    load_index_state_store(store, p);
+    const auto it = store.models.find(model_name);
+    if (it == store.models.end()) return true;
+    store.models.erase(it);
+    return save_json_file(p, store);
 }
 
 /// Exclusions that can never be removed (shown with a lock in settings).

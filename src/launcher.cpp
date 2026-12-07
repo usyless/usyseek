@@ -527,7 +527,7 @@ private:
             return;
         }
         if (indexer_.hProcess || is_named_mutex_held(INDEXER_MUTEX)) return;
-        const auto st = load_json_file<IndexState>(state_path());
+        const auto st = load_index_state(settings_.model_name);
         const int64_t now = unix_now();
         if (maybe_push_stale_index_notification_on_disk(st.last_index_unix, settings_.stale_index_notify_days,
                                                         settings_.stale_index_repeat_days, now, true)) {

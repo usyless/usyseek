@@ -1367,12 +1367,12 @@ private:
 
             const wchar_t* status_txt = stopping ? L"Stopping…" : (running ? phase_label(d.phase) : (sh_.index_state.last_error.empty() ? L"Up to date" : L"Error"));
             D2D1_COLOR_F badge_col = running ? cv.theme().amber : (sh_.index_state.last_error.empty() ? cv.theme().mint : cv.theme().error);
-            if (!running && d.phase == Phase::Stopped && sh_.index_state.last_error.empty()) {
-                status_txt = L"Stopped";
-                badge_col = cv.theme().amber;
-            } else if (!running && sh_.index_state.last_index_unix == 0) {
+            if (!running && sh_.index_state.last_index_unix == 0 && sh_.index_state.last_error.empty()) {
                 status_txt = L"Never indexed";
                 badge_col = cv.theme().outline;
+            } else if (!running && d.phase == Phase::Stopped && sh_.index_state.last_error.empty()) {
+                status_txt = L"Stopped";
+                badge_col = cv.theme().amber;
             }
             const float bw = cv.measure(status_txt, Font::Caption) + 28.0f;
             const uint64_t fail_cnt = running ? d.failed : sh_.failed_files.size();
@@ -3758,7 +3758,7 @@ private:
                         sh_.engine.post_when_ready([this, coll = std::move(coll)](Db& db) mutable {
                             std::error_code ec;
                             fs::remove(failed_path(coll), ec);
-                            fs::remove(state_path(), ec);
+                            (void)erase_index_state(coll);
                             std::string drop_err;
                             const bool ok = db.drop_collection(coll, &drop_err);
                             if (ok) {
@@ -3806,8 +3806,8 @@ private:
                         const bool is_active = col.name == sh_.settings.model_name;
                         std::error_code ec;
                         fs::remove(failed_path(col.name), ec);
+                        (void)erase_index_state(col.name);
                         if (is_active) {
-                            fs::remove(state_path(), ec);
                             sh_.index_state = {};
                             sh_.failed_files.clear();
                             sh_.db_count = 0;
@@ -4247,13 +4247,16 @@ private:
             case IdStaleRepeatField: focus_field(stale_repeat_field_); break;
             case IdResetAutoBatch: {
                 // Re-read first: the indexer owns the rest of this file and may have written to it since
-                auto st = load_json_file<IndexState>(state_path());
-                st.auto_batch = 0;
-                st.auto_batch_key.clear();
-                if (!save_json_file(state_path(), st)) {
+                IndexState updated;
+                const bool saved = update_index_state(sh_.settings.model_name, [&](IndexState& st) {
+                    st.auto_batch = 0;
+                    st.auto_batch_key.clear();
+                    updated = st;
+                });
+                if (!saved) {
                     sh_.notify("warning", "Settings", "Failed to save state.json", win32_error_utf8(), "save-state");
                 }
-                sh_.index_state = std::move(st);
+                sh_.index_state = std::move(updated);
                 break;
             }
             case IdBrowseScript:
