@@ -235,19 +235,6 @@ build/bin/
 
 ---
 
-## Interactive UI Mockup
-
-An interactive, browser-based prototype of the Material 3 search pill and settings interface is included under [`mockup/`](./mockup):
-
-- Double-click [`mockup/index.html`](./mockup/index.html) or run [`mockup/run_mockup.bat`](./mockup/run_mockup.bat)
-- Or start a local server:
-  ```bash
-  python mockup/serve.py
-  ```
-  and visit `http://localhost:5173/index.html`.
-
----
-
 ## Getting Help & Community
 
 - **Found a bug?** Open an issue on GitHub.
