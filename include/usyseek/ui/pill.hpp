@@ -489,7 +489,7 @@ private:
     // ------------------------------------------------------------------------------------------
     // Layout constants (DIPs)
     // ------------------------------------------------------------------------------------------
-    static constexpr float HEADER_H = 68.0f;
+    static constexpr float HEADER_H = 60.0f;
     static constexpr float STATUS_H = 30.0f;
     static constexpr float PAD = 14.0f;
     static constexpr float GAP = 12.0f;
@@ -2174,7 +2174,7 @@ private:
     }
 
     void draw_header(Canvas& cv, D2D1_RECT_F pr) {
-        const float cy = pr.top + (HEADER_H / 2.0f) + 4.0f;
+        const float cy = pr.top + (HEADER_H / 2.0f);
         // Search glyph with a status dot
         const D2D1_RECT_F ic = rect(pr.left + 16, cy - 12, 24, 24);
         cv.icon(glyph::search, ic, cv.theme().on_surface_variant, Font::IconLarge);
