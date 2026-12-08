@@ -5,6 +5,8 @@
 #include <usyseek/indexer/resize_math.hpp>
 #include <usyseek/svg.hpp>
 
+#include <usylibpp/ui/image_orientation.hpp>
+
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -82,8 +84,8 @@ public:
         if (FAILED(frame->GetSize(&w, &h))) return fail(L"Failed to read image dimensions");
         if (w < 32 || h < 32) return fail(L"Image smaller than 32x32 minimum");
 
-        const WICBitmapTransformOptions orient = orientation(frame.get());
-        const bool swapped = (static_cast<unsigned>(orient) & static_cast<unsigned>(WICBitmapTransformRotate90)) != 0;
+        const uint16_t orient = orientation(frame.get());
+        const bool swapped = usylibpp::ui::exif_orientation_swaps_dims(orient);
 
         Decoded out;
         out.width = swapped ? h : w;
@@ -168,15 +170,15 @@ public:
         }
         PropVariantClear(&dur);
 
-        WICBitmapTransformOptions orient = WICBitmapTransformRotate0;
+        uint16_t orient = 1u;
         if (rotation == 90) {
-            orient = WICBitmapTransformRotate90;
+            orient = 6u;
         } else if (rotation == 180) {
-            orient = WICBitmapTransformRotate180;
+            orient = 3u;
         } else if (rotation == 270) {
-            orient = WICBitmapTransformRotate270;
+            orient = 8u;
         }
-        const bool swapped = rotation == 90 || rotation == 270;
+        const bool swapped = usylibpp::ui::exif_orientation_swaps_dims(orient);
 
         Decoded out;
         out.width = swapped ? h : w;
@@ -348,7 +350,7 @@ private:
                 wil::com_ptr<IWICBitmap> bmp;
                 if (SUCCEEDED(wic_->CreateBitmapFromMemory(cw, ch, GUID_WICPixelFormat32bppPBGRA, cw * 4, static_cast<UINT>(gif_canvas_.size()), gif_canvas_.data(), &bmp))) {
                     Frame f;
-                    if (resize(bmp.get(), cw, ch, WICBitmapTransformRotate0, f, video_size_)) {
+                    if (resize(bmp.get(), cw, ch, 1u, f, video_size_)) {
                         lumas.push_back(mean_luma(f.rgb));
                         sampled.push_back(std::move(f));
                     }
@@ -547,30 +549,21 @@ private:
         return n ? static_cast<double>(sum) / static_cast<double>(n) : 0.0;
     }
 
-    static WICBitmapTransformOptions orientation(IWICBitmapFrameDecode* frame) noexcept {
+    static uint16_t orientation(IWICBitmapFrameDecode* frame) noexcept {
         wil::com_ptr<IWICMetadataQueryReader> q;
-        if (FAILED(frame->GetMetadataQueryReader(&q))) return WICBitmapTransformRotate0;
+        if (FAILED(frame->GetMetadataQueryReader(&q))) return 1u;
         PROPVARIANT v;
         PropVariantInit(&v);
-        UINT o = 1;
+        uint16_t o = 1u;
         if (SUCCEEDED(q->GetMetadataByName(L"System.Photo.Orientation", &v)) && v.vt == VT_UI2) o = v.uiVal;
         PropVariantClear(&v);
-        switch (o) {
-            case 2: return WICBitmapTransformFlipHorizontal;
-            case 3: return WICBitmapTransformRotate180;
-            case 4: return WICBitmapTransformFlipVertical;
-            case 5: return static_cast<WICBitmapTransformOptions>(static_cast<unsigned>(WICBitmapTransformRotate90) | static_cast<unsigned>(WICBitmapTransformFlipHorizontal));
-            case 6: return WICBitmapTransformRotate90;
-            case 7: return static_cast<WICBitmapTransformOptions>(static_cast<unsigned>(WICBitmapTransformRotate270) | static_cast<unsigned>(WICBitmapTransformFlipHorizontal));
-            case 8: return WICBitmapTransformRotate270;
-            default: return WICBitmapTransformRotate0;
-        }
+        return (o >= 1u && o <= 8u) ? o : 1u;
     }
 
-    /// Scales (with the JPEG DCT fast path when the source supports it), orients, converts to RGB and crops/pads.
-    bool resize(IWICBitmapSource* src, UINT w, UINT h, WICBitmapTransformOptions orient, Frame& out,
+    /// Scales (with the JPEG DCT fast path when the source supports it), converts to RGB, orients in memory, and crops/pads.
+    bool resize(IWICBitmapSource* src, UINT w, UINT h, uint16_t orient, Frame& out,
                 UINT target_size = 0, std::optional<TargetSize> fixed_target = std::nullopt) {
-        const bool swapped = (static_cast<unsigned>(orient) & static_cast<unsigned>(WICBitmapTransformRotate90)) != 0;
+        const bool swapped = usylibpp::ui::exif_orientation_swaps_dims(orient);
         const UINT ow_u = swapped ? h : w;
         const UINT oh_u = swapped ? w : h;
         const double ow = ow_u;
@@ -597,52 +590,83 @@ private:
             }
         }
 
+        const UINT raw_w = swapped ? sh : sw;
+        const UINT raw_h = swapped ? sw : sh;
         wil::com_ptr<IWICBitmapScaler> scaler;
         if (FAILED(wic_->CreateBitmapScaler(&scaler))) return false;
-        const HRESULT hr = scaler->Initialize(src, swapped ? sh : sw, swapped ? sw : sh, WICBitmapInterpolationModeHighQualityCubic);
+        const HRESULT hr = scaler->Initialize(src, raw_w, raw_h, WICBitmapInterpolationModeHighQualityCubic);
         wil::com_ptr<IWICFormatConverter> pre;
         if (FAILED(hr)) {
             // Some pixel formats cannot be scaled directly
             if (FAILED(wic_->CreateFormatConverter(&pre))) return false;
             if (FAILED(pre->Initialize(src, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
-            if (FAILED(scaler->Initialize(pre.get(), swapped ? sh : sw, swapped ? sw : sh, WICBitmapInterpolationModeHighQualityCubic))) return false;
+            if (FAILED(scaler->Initialize(pre.get(), raw_w, raw_h, WICBitmapInterpolationModeHighQualityCubic))) return false;
         }
 
+        // Materialize pixels BEFORE applying EXIF orientation: chaining IWICBitmapFlipRotator directly onto
+        // an uncached decoder/scaler forces WIC to re-decode the source per column strip on 90/270 rotations.
         wil::com_ptr<IWICFormatConverter> conv;
         if (FAILED(wic_->CreateFormatConverter(&conv))) return false;
         if (FAILED(conv->Initialize(scaler.get(), GUID_WICPixelFormat24bppRGB, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
 
-        IWICBitmapSource* final_src = conv.get();
-        wil::com_ptr<IWICBitmapFlipRotator> rot;
-        if (orient != WICBitmapTransformRotate0) {
-            if (FAILED(wic_->CreateBitmapFlipRotator(&rot)) || FAILED(rot->Initialize(conv.get(), orient))) return false;
-            final_src = rot.get();
-        }
-
         if (mode_ == ResizeMode::KeepRatio) {
-            const UINT stride = sw * 3;
+            const UINT stride = sw * 3u;
             out.width = sw;
             out.height = sh;
             out.rgb.resize(static_cast<size_t>(stride) * sh);
-            return SUCCEEDED(final_src->CopyPixels(nullptr, stride, static_cast<UINT>(out.rgb.size()), out.rgb.data()));
+            if (swapped) {
+                const UINT raw_stride = raw_w * 3u;
+                resize_tmp_.resize(static_cast<size_t>(raw_stride) * raw_h);
+                if (FAILED(conv->CopyPixels(nullptr, raw_stride, static_cast<UINT>(resize_tmp_.size()), resize_tmp_.data()))) return false;
+                usylibpp::ui::apply_exif_orientation_transpose<3>(resize_tmp_.data(), raw_w, raw_h, out.rgb.data(), stride, orient);
+                return true;
+            }
+            if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(out.rgb.size()), out.rgb.data()))) return false;
+            if (orient >= 2u && orient <= 4u) {
+                usylibpp::ui::apply_exif_orientation_inplace<3>(out.rgb.data(), sw, sh, orient);
+            }
+            return true;
         }
 
-        const UINT stride = S * 3;
+        const UINT stride = S * 3u;
         out.width = S;
         out.height = S;
         if (mode_ == ResizeMode::Longest) {
-            out.rgb.assign(static_cast<size_t>(S) * S * 3, 0);
-            const size_t x0 = (S - sw) / 2;
-            const size_t y0 = (S - sh) / 2;
-            const size_t row = static_cast<size_t>(sw) * 3;
-            resize_tmp_.resize(row * sh);
-            if (FAILED(final_src->CopyPixels(nullptr, sw * 3, static_cast<UINT>(resize_tmp_.size()), resize_tmp_.data()))) return false;
-            for (size_t y = 0; y < sh; ++y) std::memcpy(out.rgb.data() + ((y0 + y) * stride) + (x0 * 3), resize_tmp_.data() + (y * row), row);
+            out.rgb.assign(static_cast<size_t>(S) * S * 3u, 0);
+            const size_t x0 = (S - sw) / 2u;
+            const size_t y0 = (S - sh) / 2u;
+            const UINT raw_stride = raw_w * 3u;
+            resize_tmp_.resize(static_cast<size_t>(raw_stride) * raw_h);
+            if (FAILED(conv->CopyPixels(nullptr, raw_stride, static_cast<UINT>(resize_tmp_.size()), resize_tmp_.data()))) return false;
+            if (swapped) {
+                usylibpp::ui::apply_exif_orientation_transpose<3>(
+                    resize_tmp_.data(), raw_w, raw_h, out.rgb.data() + (y0 * stride) + (x0 * 3u), stride, orient);
+            } else {
+                if (orient >= 2u && orient <= 4u) {
+                    usylibpp::ui::apply_exif_orientation_inplace<3>(resize_tmp_.data(), sw, sh, orient);
+                }
+                const size_t row = static_cast<size_t>(sw) * 3u;
+                for (size_t y = 0; y < sh; ++y) {
+                    std::memcpy(out.rgb.data() + ((y0 + y) * stride) + (x0 * 3u), resize_tmp_.data() + (y * row), row);
+                }
+            }
             return true;
         }
-        out.rgb.resize(static_cast<size_t>(S) * S * 3);
-        const WICRect rc{.X = static_cast<INT>((sw - S) / 2), .Y = static_cast<INT>((sh - S) / 2), .Width = static_cast<INT>(S), .Height = static_cast<INT>(S)};
-        return SUCCEEDED(final_src->CopyPixels(&rc, stride, static_cast<UINT>(out.rgb.size()), out.rgb.data()));
+
+        const auto crop = usylibpp::ui::exif_oriented_crop_to_source(sw, sh, (sw - S) / 2u, (sh - S) / 2u, S, S, orient);
+        const WICRect rc{.X = static_cast<INT>(crop.x), .Y = static_cast<INT>(crop.y), .Width = static_cast<INT>(crop.w), .Height = static_cast<INT>(crop.h)};
+        out.rgb.resize(static_cast<size_t>(S) * S * 3u);
+        if (swapped) {
+            resize_tmp_.resize(static_cast<size_t>(S) * S * 3u);
+            if (FAILED(conv->CopyPixels(&rc, stride, static_cast<UINT>(resize_tmp_.size()), resize_tmp_.data()))) return false;
+            usylibpp::ui::apply_exif_orientation_transpose<3>(resize_tmp_.data(), S, S, out.rgb.data(), stride, orient);
+            return true;
+        }
+        if (FAILED(conv->CopyPixels(&rc, stride, static_cast<UINT>(out.rgb.size()), out.rgb.data()))) return false;
+        if (orient >= 2u && orient <= 4u) {
+            usylibpp::ui::apply_exif_orientation_inplace<3>(out.rgb.data(), S, S, orient);
+        }
+        return true;
     }
 
     wil::com_ptr<IWICImagingFactory> wic_;
