@@ -522,6 +522,7 @@ private:
         IdCardPreview,
         IdGroupToggle,
         IdCardMoreTags,
+        IdCopyTagChip,
         IdTagChip,
         IdScrollbar,
         IdMenu,
@@ -568,8 +569,24 @@ private:
         bool group_expanded = false;   // valid on leader: true while copies are expanded inline
         uint32_t group_pos = 0;        // 1-based position inside group (1 = leader, 2..N = copies)
         uint32_t group_total = 0;      // total copies in group (>= 2 when grouped)
-        std::vector<DbDupPoint> group_dups; // stored on leader
+        std::vector<DbDupPoint> group_dups;          // stored on leader
+        std::vector<std::string> group_extra_tags;   // distinct tags present only on group_dups (not on leader)
+        std::vector<std::wstring> group_extra_tags_w;
     };
+
+    static void rebuild_group_extra_tags(Item& leader) {
+        leader.group_extra_tags.clear();
+        leader.group_extra_tags_w.clear();
+        if (!leader.group_leader || leader.group_dups.empty()) return;
+        for (const DbDupPoint& dup : leader.group_dups) {
+            for (const std::string& tag : dup.p.t) {
+                if (std::ranges::find(leader.pt.p.t, tag) != leader.pt.p.t.end()) continue;
+                if (std::ranges::find(leader.group_extra_tags, tag) != leader.group_extra_tags.end()) continue;
+                leader.group_extra_tags.push_back(tag);
+                leader.group_extra_tags_w.push_back(to_wide(tag));
+            }
+        }
+    }
 
     static Item make_item(DbPoint p) {
         Item it;
@@ -594,6 +611,7 @@ private:
             it.group_dups = std::move(p.d);
         }
         it.pt = std::move(p);
+        if (it.group_leader) rebuild_group_extra_tags(it);
         return it;
     }
 
@@ -645,7 +663,7 @@ private:
         if (leader.group_dups.empty()) return;
 
         if (!leader.group_expanded) {
-            const uint32_t total = static_cast<uint32_t>(1 + leader.group_dups.size());
+            const auto total = static_cast<uint32_t>(1 + leader.group_dups.size());
             std::vector<Item> copies;
             copies.reserve(leader.group_dups.size());
             for (size_t k = 0; k < leader.group_dups.size(); ++k) {
@@ -683,6 +701,150 @@ private:
             items_[leader_idx].group_expanded = false;
         }
         apply_height();
+        scroll_ = target_scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
+        invalidate();
+    }
+
+    void toggle_all_groups() {
+        if (items_.empty()) return;
+        bool has_group = false;
+        bool any_collapsed = false;
+        for (const Item& it : items_) {
+            if (it.group_leader && !it.group_dups.empty()) {
+                has_group = true;
+                if (!it.group_expanded) {
+                    any_collapsed = true;
+                    break;
+                }
+            }
+        }
+        if (!has_group) return;
+        const bool want_expand = any_collapsed;
+
+        // Pick a scroll anchor before rebuilding: prefer the focused card if visible,
+        // then the first selected card that is visible, then the first visible card.
+        const Grid old_g = grid();
+        const auto is_visible = [&](int idx) noexcept -> bool {
+            if (idx < 0 || std::cmp_greater_equal(idx, items_.size())) return false;
+            const D2D1_RECT_F r = card_rect(old_g, idx);
+            return r.bottom > old_g.view.top && r.top < old_g.view.bottom;
+        };
+        int anchor_idx = -1;
+        if (is_visible(focus_)) {
+            anchor_idx = focus_;
+        } else {
+            const int first_row = std::max(0, static_cast<int>(std::floor((scroll_ - PAD) / (old_g.card_h + GAP))));
+            const int start_i = std::clamp(first_row * old_g.cols, 0, static_cast<int>(items_.size()) - 1);
+            int first_vis = -1;
+            for (int i = start_i; std::cmp_less(i, items_.size()); ++i) {
+                const D2D1_RECT_F r = card_rect(old_g, i);
+                if (r.top >= old_g.view.bottom) break;
+                if (r.bottom > old_g.view.top) {
+                    if (first_vis < 0) first_vis = i;
+                    if (selected_.contains(items_[i].pt.id)) {
+                        anchor_idx = i;
+                        break;
+                    }
+                }
+            }
+            if (anchor_idx < 0) anchor_idx = first_vis;
+        }
+        uint64_t anchor_id = 0;
+        float anchor_rel_y = PAD;
+        if (anchor_idx >= 0) {
+            const Item& a = items_[anchor_idx];
+            anchor_id = (!want_expand && a.group_id != 0 && !a.group_leader) ? a.group_id : a.pt.id;
+            anchor_rel_y = card_rect(old_g, anchor_idx).top - old_g.view.top;
+        }
+
+        uint64_t focus_id = 0;
+        if (focus_ >= 0 && std::cmp_less(focus_, items_.size())) {
+            const Item& f = items_[focus_];
+            focus_id = (!want_expand && f.group_id != 0 && !f.group_leader) ? f.group_id : f.pt.id;
+        }
+        uint64_t preview_id = 0;
+        bool close_pv = false;
+        if (preview_ >= 0 && std::cmp_less(preview_, items_.size())) {
+            const Item& pv = items_[preview_];
+            if (!want_expand && pv.group_id != 0 && !pv.group_leader) {
+                close_pv = true;
+            } else {
+                preview_id = pv.pt.id;
+            }
+        }
+
+        size_t next_size = 0;
+        if (want_expand) {
+            next_size = items_.size();
+            for (const Item& it : items_) {
+                if (it.group_leader && !it.group_expanded) next_size += it.group_dups.size();
+            }
+        } else {
+            for (const Item& it : items_) {
+                if (it.group_id == 0 || it.group_leader) ++next_size;
+            }
+        }
+
+        std::vector<Item> next;
+        next.reserve(next_size);
+        int new_anchor_idx = -1;
+        int new_focus = -1;
+        int new_preview = -1;
+        const auto track = [&](int ni, uint64_t id) noexcept {
+            if (anchor_id != 0 && id == anchor_id) new_anchor_idx = ni;
+            if (focus_id != 0 && id == focus_id) new_focus = ni;
+            if (preview_id != 0 && id == preview_id) new_preview = ni;
+        };
+
+        for (Item& it : items_) {
+            if (want_expand) {
+                const bool expand_this = it.group_leader && !it.group_expanded && !it.group_dups.empty();
+                if (expand_this) it.group_expanded = true;
+                const int leader_ni = static_cast<int>(next.size());
+                const uint64_t gid = it.pt.id;
+                next.push_back(std::move(it));
+                track(leader_ni, gid);
+                if (expand_this) {
+                    const auto total = static_cast<uint32_t>(1 + next[leader_ni].group_dups.size());
+                    for (size_t k = 0; k < next[leader_ni].group_dups.size(); ++k) {
+                        const uint64_t dup_id = next[leader_ni].group_dups[k].id;
+                        const int dup_ni = static_cast<int>(next.size());
+                        next.push_back(make_dup_item(next[leader_ni].group_dups[k], gid, static_cast<uint32_t>(k + 2), total));
+                        track(dup_ni, dup_id);
+                    }
+                }
+            } else {
+                if (it.group_id != 0 && !it.group_leader) {
+                    selected_.erase(it.pt.id);
+                    continue;
+                }
+                if (it.group_leader) it.group_expanded = false;
+                const int ni = static_cast<int>(next.size());
+                const uint64_t id = it.pt.id;
+                next.push_back(std::move(it));
+                track(ni, id);
+            }
+        }
+
+        items_ = std::move(next);
+        focus_ = new_focus;
+        if (close_pv) {
+            close_preview(false);
+        } else if (preview_ >= 0) {
+            preview_ = new_preview;
+        }
+
+        apply_height();
+        const Grid new_g = grid();
+        if (new_anchor_idx >= 0) {
+            const int new_row = new_anchor_idx / new_g.cols;
+            const float new_card_content_y = PAD + (static_cast<float>(new_row) * (new_g.card_h + GAP));
+            scroll_ = target_scroll_ = std::clamp(new_card_content_y - anchor_rel_y, 0.0f, max_scroll());
+        } else {
+            scroll_ = target_scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
+        }
+        clear_hover(false);
+        full_dirty_ = true;
         invalidate();
     }
 
@@ -834,6 +996,7 @@ private:
             case IdCardName:
             case IdCardDir:
             case IdCardMoreTags:
+            case IdCopyTagChip:
             case IdTagChip: return {IdCard, idx};
             case IdField:
             case IdGrid:
@@ -1473,6 +1636,7 @@ private:
                     } else {
                         title = ulp::str::concat_strings(L"Copy ", to_fixed_wstr(it.group_pos), L" of ", to_fixed_wstr(it.group_total), L" — click to collapse");
                     }
+                    subtitle = L"Ctrl+G to expand/collapse all";
                     return true;
                 }
                 return false;
@@ -1486,11 +1650,35 @@ private:
                 return false;
             case IdCardMoreTags:
                 if (idx >= 0 && std::cmp_less(idx, items_.size())) {
-                    for (size_t k = 0; k < items_[idx].tags_w.size(); ++k) {
+                    const Item& it = items_[idx];
+                    for (size_t k = 0; k < it.tags_w.size(); ++k) {
                         if (k) title += L", ";
-                        title += items_[idx].tags_w[k];
+                        title += it.tags_w[k];
+                    }
+                    if (it.group_leader && !it.group_expanded && !it.group_extra_tags_w.empty()) {
+                        std::wstring extra;
+                        extra = L"In collapsed copies: ";
+                        for (size_t k = 0; k < it.group_extra_tags_w.size(); ++k) {
+                            if (k) extra += L", ";
+                            extra += it.group_extra_tags_w[k];
+                        }
+                        if (title.empty()) {
+                            title = std::move(extra);
+                        } else {
+                            subtitle = std::move(extra);
+                        }
                     }
                     return !title.empty();
+                }
+                return false;
+            case IdCopyTagChip:
+                if (idx >= 0 && std::cmp_less(idx, items_.size()) && !items_[idx].group_extra_tags_w.empty()) {
+                    title = L"Tag on collapsed copy";
+                    for (size_t k = 0; k < items_[idx].group_extra_tags_w.size(); ++k) {
+                        if (k) subtitle += L", ";
+                        subtitle += items_[idx].group_extra_tags_w[k];
+                    }
+                    return true;
                 }
                 return false;
             case IdPvPlay:
@@ -2455,11 +2643,17 @@ private:
         const float lx = r.left + 12.0f;
         const float rw = g.card_w - 24.0f;
         const float tag_y = tr.bottom + 52.0f;
+        const bool show_extra_tags = it.group_leader && !it.group_expanded && !it.group_extra_tags_w.empty();
+        const size_t total_tags = it.tags_w.size() + (show_extra_tags ? it.group_extra_tags_w.size() : 0u);
         float tx = lx;
         size_t shown = 0;
+        bool tags_full = false;
         for (const auto& t : it.tags_w) {
             const float w = cv.measure(t, Font::Caption) + 23.0f;
-            if (tx + w > lx + rw - 34.0f && shown < it.tags_w.size()) break;
+            if (tx + w > lx + rw - 34.0f && shown < total_tags) {
+                tags_full = true;
+                break;
+            }
             const D2D1_COLOR_F col = cv.tag_color(it.pt.p.t[shown]);
             const D2D1_RECT_F chip_r = rect(tx, tag_y, w, 20.0f);
             cv.fill_round(chip_r, 10.0f, with_alpha(col, 0.13f));
@@ -2469,9 +2663,23 @@ private:
             tx += w + 5.0f;
             ++shown;
         }
-        if (shown < it.tags_w.size()) {
+        if (show_extra_tags && !tags_full) {
+            for (size_t k = 0; k < it.group_extra_tags_w.size(); ++k) {
+                const float w = cv.measure(it.group_extra_tags_w[k], Font::Caption) + 23.0f;
+                if (tx + w > lx + rw - 34.0f && shown < total_tags) break;
+                const D2D1_COLOR_F col = cv.tag_color(it.group_extra_tags[k]);
+                const D2D1_RECT_F chip_r = rect(tx, tag_y, w, 20.0f);
+                cv.fill_round(chip_r, 10.0f, with_alpha(col, 0.05f));
+                cv.stroke_round(chip_r, 10.0f, with_alpha(col, 0.26f));
+                cv.stroke_circle({.x = tx + 10.0f, .y = tag_y + 10.0f}, 2.5f, with_alpha(col, 0.78f), 1.2f);
+                cv.hit(chip_r, IdCopyTagChip, i);
+                tx += w + 5.0f;
+                ++shown;
+            }
+        }
+        if (shown < total_tags) {
             std::array<wchar_t, 16> more_buf; // NOLINT(cppcoreguidelines-pro-type-member-init)
-            const int more_len = swprintf_s(more_buf.data(), more_buf.size(), L"+%zu", it.tags_w.size() - shown);
+            const int more_len = swprintf_s(more_buf.data(), more_buf.size(), L"+%zu", total_tags - shown);
             const std::wstring_view more{more_buf.data(), more_len > 0 ? static_cast<size_t>(more_len) : 0u};
             const float w = cv.measure(more, Font::Caption) + 12.0f;
             const D2D1_RECT_F mr = rect(tx, tag_y, w, 20.0f);
@@ -2530,19 +2738,36 @@ private:
         if (cv.measure(it.dir, Font::MonoSmall) > rw) cv.hit(dir_r, IdCardDir, i);
         y += 22.0f;
 
+        const bool show_extra_tags = it.group_leader && !it.group_expanded && !it.group_extra_tags_w.empty();
+        const size_t total_tags = it.tags_w.size() + (show_extra_tags ? it.group_extra_tags_w.size() : 0u);
         float tx = lx;
         size_t shown = 0;
+        bool tags_full = false;
         for (const auto& t : it.tags_w) {
             const float tw = cv.measure(t, Font::Caption);
             const float w = tw + 23.0f;
-            if (tx + w > lx + rw - 34.0f && shown < it.tags_w.size()) break;
+            if (tx + w > lx + rw - 34.0f && shown < total_tags) {
+                tags_full = true;
+                break;
+            }
             cv.text(t, rect(tx + 16.0f, y, tw + 2.0f, 20.0f), Font::Caption, cv.tag_color(it.pt.p.t[shown]));
             tx += w + 5.0f;
             ++shown;
         }
-        if (shown < it.tags_w.size()) {
+        if (show_extra_tags && !tags_full) {
+            for (size_t k = 0; k < it.group_extra_tags_w.size(); ++k) {
+                const float tw = cv.measure(it.group_extra_tags_w[k], Font::Caption);
+                const float w = tw + 23.0f;
+                if (tx + w > lx + rw - 34.0f && shown < total_tags) break;
+                cv.text(it.group_extra_tags_w[k], rect(tx + 16.0f, y, tw + 2.0f, 20.0f), Font::Caption,
+                        with_alpha(cv.tag_color(it.group_extra_tags[k]), 0.72f));
+                tx += w + 5.0f;
+                ++shown;
+            }
+        }
+        if (shown < total_tags) {
             std::array<wchar_t, 16> more_buf; // NOLINT(cppcoreguidelines-pro-type-member-init)
-            const int more_len = swprintf_s(more_buf.data(), more_buf.size(), L"+%zu", it.tags_w.size() - shown);
+            const int more_len = swprintf_s(more_buf.data(), more_buf.size(), L"+%zu", total_tags - shown);
             const std::wstring_view more{more_buf.data(), more_len > 0 ? static_cast<size_t>(more_len) : 0u};
             const float w = cv.measure(more, Font::Caption) + 12.0f;
             cv.text(more, rect(tx, y, w, 20.0f), Font::Caption, cv.theme().on_surface_variant, Align::Center);
@@ -2869,7 +3094,8 @@ private:
             std::vector<std::string> tags;
         };
         std::vector<Change> changes;
-        for (auto& it : items_) {
+        for (size_t idx = 0; idx < items_.size(); ++idx) {
+            Item& it = items_[idx];
             if (!selected_.contains(it.pt.id)) continue;
             auto& t = it.pt.p.t;
             const auto pos = std::ranges::find(t, tag);
@@ -2883,6 +3109,22 @@ private:
             it.tags_w.clear();
             it.tags_w.reserve(t.size());
             for (const auto& s : t) it.tags_w.push_back(to_wide(s));
+            if (it.group_leader) {
+                rebuild_group_extra_tags(it);
+            } else if (it.group_id != 0) {
+                for (size_t k = idx; k-- > 0;) {
+                    if (items_[k].group_leader && items_[k].pt.id == it.group_id) {
+                        for (DbDupPoint& dup : items_[k].group_dups) {
+                            if (dup.id == it.pt.id) {
+                                dup.p.t = t;
+                                break;
+                            }
+                        }
+                        rebuild_group_extra_tags(items_[k]);
+                        break;
+                    }
+                }
+            }
             changes.emplace_back(it.pt.id, it.pt.p.p, t);
         }
         if (changes.empty()) return;
@@ -4857,6 +5099,7 @@ private:
             case IdCardName:
             case IdCardDir:
             case IdCardMoreTags:
+            case IdCopyTagChip:
             case IdTagChip: {
                 const uint64_t cid = items_[idx].pt.id;
                 if (dbl) {
@@ -5183,6 +5426,7 @@ private:
             if (vk == VK_OEM_PLUS || vk == VK_ADD) { step_grid_zoom(1); return; }
             if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) { step_grid_zoom(-1); return; }
             if (vk == '0' || vk == VK_NUMPAD0) { set_grid_zoom(GRID_ZOOM_MIN); return; }
+            if (vk == 'G') { toggle_all_groups(); return; }
         }
         if (vk == VK_SPACE && !field_.focused && focus_ >= 0 && std::cmp_less(focus_, items_.size())) {
             swallow_space_ = true;
