@@ -976,6 +976,7 @@ std::vector<FileEntry> walk_dirs(const Scope& scope) {
 struct FailureCache {
     fs::path path;
     std::unordered_map<uint64_t, FailedFile> entries;
+    bool dirty = false;
 
     explicit FailureCache(std::string_view coll) : path{failed_path(coll)} {
         for (auto& f : load_failed_files(coll)) {
@@ -994,16 +995,20 @@ struct FailureCache {
             if (c == L'\t' || c == L'\r' || c == L'\n') c = L' ';
         }
         entries[e.id] = FailedFile{.id = e.id, .mtime = e.mtime, .size = e.size, .path = e.path, .reason = std::move(clean)};
+        dirty = true;
     }
-    void remove(uint64_t id) { entries.erase(id); }
+    void remove(uint64_t id) {
+        if (entries.erase(id) > 0) dirty = true;
+    }
     void prune(const Scope& scope) {
-        std::erase_if(entries, [&](const auto& kv) {
+        const size_t removed = std::erase_if(entries, [&](const auto& kv) {
             const auto& f = kv.second;
             if (f.path.empty()) return false;
             return !scope.in_scope(f.path) || GetFileAttributesW(f.path.c_str()) == INVALID_FILE_ATTRIBUTES;
         });
+        if (removed > 0) dirty = true;
     }
-    void save() const {
+    void save() {
         std::string out;
         for (const auto& [id, f] : entries) {
             append_to(out,
@@ -1013,12 +1018,17 @@ struct FailureCache {
                       f.path, "\t",
                       f.reason.empty() ? std::wstring_view{L"Decode failed"} : std::wstring_view{f.reason}, "\n");
         }
-        if (!write_file_atomic(path, std::string_view{out})) {
+        if (write_file_atomic(path, std::string_view{out})) {
+            dirty = false;
+        } else {
             push_notification_to_disk(
                 "error", "Indexer", "Failed to save failed-files log",
                 concat_utf8("Could not write ", path, " (", win32_error_utf8(GetLastError()), ")."),
                 "save-failed-log", true);
         }
+    }
+    void save_if_dirty() {
+        if (dirty) save();
     }
 };
 
@@ -1989,6 +1999,13 @@ int run_indexer(const Settings& settings) {
     pr.d.batch = batch;
     wlog(L"Batch size {}, {} files to embed\n", batch, todo.size());
 
+    if (db_modified && !stopping()) {
+        std::string flush_err;
+        if (!db.flush(coll, &flush_err)) {
+            std::println("pre-embedding database flush failed: {}", flush_err);
+        }
+    }
+
     // --- Decode workers
     pr.phase(Phase::Embedding);
     const uint32_t video_frames = vision.video_frames;
@@ -2028,8 +2045,12 @@ int run_indexer(const Settings& settings) {
         });
     }
 
-    // --- Upload (single background thread so the GPU never waits on gRPC)
+    // --- Upload & periodic disk checkpointing (single background thread so the GPU stays busy)
     // Declared before `upload` so `upload`'s destructor joins before destroying these shared targets.
+    constexpr size_t UPSERT_BATCH_SIZE = 256;
+    constexpr size_t CHECKPOINT_POINTS = 2048;
+    constexpr auto CHECKPOINT_INTERVAL = std::chrono::seconds(30);
+
     struct UploadBatch {
         std::vector<uint64_t> ids;
         std::vector<float> vecs;
@@ -2047,23 +2068,33 @@ int run_indexer(const Settings& settings) {
     std::future<UploadBatch> upload;
     UploadBatch cur_batch;
     UploadBatch spare_batch;
-    const auto flush = [&](bool wait) {
+    size_t unflushed_points = 0;
+    auto last_disk_flush = std::chrono::steady_clock::now();
+    const auto submit_upload = [&](bool wait, bool flush_disk) {
         if (upload.valid()) {
             spare_batch = upload.get();
             spare_batch.clear();
         }
-        if (!cur_batch.ids.empty()) {
+        if (!cur_batch.ids.empty() || flush_disk) {
             upload = std::async(std::launch::async, [&db, &coll, &upsert_mx, &upsert_err, &upsert_failures, &upsert_any,
                                                      batch = std::exchange(cur_batch, std::move(spare_batch)),
-                                                     dim = vision.dim] mutable -> UploadBatch {
-                std::string e;
-                if (db.upsert(coll, batch.ids, batch.vecs, dim, batch.payloads, &e)) {
-                    upsert_any.store(true, std::memory_order_relaxed);
-                } else {
-                    std::println("upsert failed: {}", e);
-                    const std::scoped_lock lk{upsert_mx};
-                    ++upsert_failures;
-                    if (upsert_err.empty()) upsert_err = std::move(e);
+                                                     dim = vision.dim, flush_disk] mutable -> UploadBatch {
+                if (!batch.ids.empty()) {
+                    std::string e;
+                    if (db.upsert(coll, batch.ids, batch.vecs, dim, batch.payloads, &e)) {
+                        upsert_any.store(true, std::memory_order_relaxed);
+                    } else {
+                        std::println("upsert failed: {}", e);
+                        const std::scoped_lock lk{upsert_mx};
+                        ++upsert_failures;
+                        if (upsert_err.empty()) upsert_err = std::move(e);
+                    }
+                }
+                if (flush_disk) {
+                    std::string e;
+                    if (!db.flush(coll, &e)) {
+                        std::println("periodic database flush failed: {}", e);
+                    }
                 }
                 return batch;
             });
@@ -2073,6 +2104,18 @@ int run_indexer(const Settings& settings) {
             spare_batch = upload.get();
             spare_batch.clear();
         }
+    };
+    const auto maybe_checkpoint = [&](std::chrono::steady_clock::time_point now) -> bool {
+        const size_t total_unflushed = unflushed_points + cur_batch.ids.size();
+        if (total_unflushed > 0 &&
+            (total_unflushed >= CHECKPOINT_POINTS || (now - last_disk_flush) >= CHECKPOINT_INTERVAL)) {
+            submit_upload(false, true);
+            unflushed_points = 0;
+            last_disk_flush = now;
+            failures.save_if_dirty();
+            return true;
+        }
+        return false;
     };
 
     const size_t frame_bytes = static_cast<size_t>(vision.size) * vision.size * 3;
@@ -2114,6 +2157,7 @@ int run_indexer(const Settings& settings) {
         }
         if (pending.empty()) {
             if (queue.done()) break;
+            maybe_checkpoint(std::chrono::steady_clock::now());
             continue;
         }
 
@@ -2203,9 +2247,13 @@ int run_indexer(const Settings& settings) {
             ++pr.d.embedded;
             ++done_this_run;
         }
-        if (cur_batch.ids.size() >= 256) flush(false);
+        const auto now = std::chrono::steady_clock::now();
+        if (!maybe_checkpoint(now) && cur_batch.ids.size() >= UPSERT_BATCH_SIZE) {
+            unflushed_points += cur_batch.ids.size();
+            submit_upload(false, false);
+        }
 
-        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double secs = std::chrono::duration<double>(now - t0).count();
         pr.d.rate = secs > 0.5 ? static_cast<float>(static_cast<double>(done_this_run) / secs) : 0.0f;
         pr.publish();
     }
@@ -2217,7 +2265,7 @@ int run_indexer(const Settings& settings) {
     }
     queue.close();
     pool.clear();
-    flush(true);
+    submit_upload(true, false);
     if (upsert_any.load(std::memory_order_relaxed)) db_modified = true;
     failures.save();
     finish_db(!was_stopped);
