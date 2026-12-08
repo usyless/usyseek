@@ -5239,7 +5239,7 @@ private:
             return;
         }
         if (preview_valid()) {
-            flush();
+            if (hits_.empty()) flush();
             POINT pt{};
             if (!wheel_client_point(hwnd_, lp, pt)) {
                 GetCursorPos(&pt);
@@ -5497,7 +5497,6 @@ private:
     }
 
     LRESULT hit_test_nc(LPARAM lp) {
-        flush();
         POINT pt{.x = GET_X_LPARAM(lp), .y = GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd_, &pt);
         if (fullscreen_) return HTCLIENT;
@@ -5520,6 +5519,7 @@ private:
         if (t && vert) return HTTOP;
         if (btm && vert) return HTBOTTOM;
         if (p.y < pr.top + HEADER_H + STATUS_H && !menu_open_ && !drop_open_ && !show_help()) {
+            if (hits_.empty()) flush();
             const Hit* h = hit_test(hits_, p);
             if (!h) return HTCAPTION;
         }

@@ -5,7 +5,7 @@ set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF CACHE BOOL "" FORCE)
 
 project(
     usyseek
-    VERSION 0.6.4
+    VERSION 0.6.5
     LANGUAGES C CXX RC
 )
 

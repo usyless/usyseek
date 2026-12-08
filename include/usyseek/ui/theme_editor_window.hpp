@@ -2263,7 +2263,6 @@ private:
                     TrackMouseEvent(&tme);
                     tracking_ = true;
                 }
-                flush();
                 const D2D1_POINT_2F p = to_dip(lp);
                 if (selecting_text_) {
                     if ((static_cast<uint16_t>(GetAsyncKeyState(VK_LBUTTON)) & 0x8000u) == 0u || !active_field_) {
@@ -2299,6 +2298,7 @@ private:
                         return 0;
                     }
                 }
+                if (hits_.empty()) flush();
                 const Hit* h = hit_test(hits_, p);
                 const int id = h ? h->id : IdNone;
                 const int idx = h ? h->index : 0;
