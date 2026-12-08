@@ -37,6 +37,7 @@ struct Settings {
     std::string theme = "system"; // system | accent | dark | light | nord | mocha | oled | liquid-glass | liquid-glass-rounder | custom:<name>
     bool hardware_acceleration = true;
     double grid_zoom = 1.0; // >= 1.0
+    double duplicate_threshold = 0.98; // cosine similarity threshold for grouping duplicates in semantic search (1.0 = off)
     double video_volume = 1.0;
     bool video_muted = false;
 

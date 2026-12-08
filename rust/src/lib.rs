@@ -920,6 +920,159 @@ fn fuse_signals(candidates: &[(PointId, Vec<f32>)], signals: &[QuerySignal]) -> 
     scored
 }
 
+struct DedupMember {
+    id: PointId,
+    score: f32,
+    payload: Option<Payload>,
+}
+
+struct DedupGroup {
+    id: PointId,
+    score: f32,
+    vec: Vec<f32>,
+    payload: Option<Payload>,
+    dups: Vec<DedupMember>,
+}
+
+fn serialize_dedup_groups(
+    groups: Vec<DedupGroup>,
+    next: Option<u64>,
+    more: Option<bool>,
+) -> Result<Vec<u8>, String> {
+    let total_pts: usize = groups.iter().map(|g| 1 + g.dups.len()).sum();
+    let mut buf = Vec::with_capacity(32 + total_pts * 128);
+    buf.extend_from_slice(b"{\"points\":[");
+    for (i, g) in groups.into_iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        let _ = write!(buf, "{{\"id\":{},\"s\":", id_to_u64(g.id));
+        serde_json::to_writer(&mut buf, &g.score).map_err(err)?;
+        buf.extend_from_slice(b",\"p\":");
+        write_payload_json(&mut buf, g.payload)?;
+        if !g.dups.is_empty() {
+            buf.extend_from_slice(b",\"d\":[");
+            for (j, dup) in g.dups.into_iter().enumerate() {
+                if j > 0 {
+                    buf.push(b',');
+                }
+                let _ = write!(buf, "{{\"id\":{},\"s\":", id_to_u64(dup.id));
+                serde_json::to_writer(&mut buf, &dup.score).map_err(err)?;
+                buf.extend_from_slice(b",\"p\":");
+                write_payload_json(&mut buf, dup.payload)?;
+                buf.push(b'}');
+            }
+            buf.push(b']');
+        }
+        buf.push(b'}');
+    }
+    buf.push(b']');
+    if let Some(n) = next {
+        let _ = write!(buf, ",\"next\":{n}");
+    }
+    if let Some(m) = more {
+        let _ = write!(buf, ",\"more\":{m}");
+    }
+    buf.push(b'}');
+    Ok(buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_single_dedup(
+    shard: &EdgeShard,
+    qvec: Vec<f32>,
+    limit: usize,
+    offset: usize,
+    threshold: Option<f32>,
+    filter: Option<Filter>,
+    payload_sel: WithPayloadInterface,
+    dedup_threshold: f64,
+) -> Result<Vec<u8>, String> {
+    if limit == 0 {
+        return Ok(br#"{"points":[],"more":false}"#.to_vec());
+    }
+    let max_raw = limit.saturating_mul(6).max(500);
+    let chunk_size = limit.saturating_mul(2).max(64).min(max_raw);
+    let mut groups: Vec<DedupGroup> = Vec::with_capacity(limit);
+    let mut consumed: usize = 0;
+    let mut raw_offset: usize = offset;
+    let mut stopped_early = false;
+    let mut db_exhausted = false;
+
+    while consumed < max_raw {
+        let want = chunk_size.min(max_raw - consumed);
+        let mut b = QueryRequestBuilder::new(want)
+            .offset(raw_offset)
+            .query(ScoringQuery::Vector(QueryEnum::Nearest(
+                NamedQuery::default_dense(qvec.clone()),
+            )))
+            .with_payload(payload_sel.clone())
+            .with_vector(WithVector::Bool(true))
+            .params(SearchParams {
+                exact: true,
+                ..Default::default()
+            });
+        if let Some(t) = threshold {
+            b = b.score_threshold(t);
+        }
+        if let Some(ref f) = filter {
+            b = b.filter(f.clone());
+        }
+        let batch = shard.query(b.build()).map_err(err)?;
+        let batch_len = batch.len();
+        if batch_len == 0 {
+            db_exhausted = true;
+            break;
+        }
+        for pt in batch {
+            let mut vec_opt = extract_dense_vector(pt.vector);
+            let matched = if let Some(ref mut v) = vec_opt
+                && l2_normalize(v)
+            {
+                groups
+                    .iter()
+                    .rposition(|g| !g.vec.is_empty() && dot_f32(v, &g.vec) >= dedup_threshold)
+            } else {
+                vec_opt = None;
+                None
+            };
+
+            if let Some(gi) = matched {
+                groups[gi].dups.push(DedupMember {
+                    id: pt.id,
+                    score: pt.score,
+                    payload: pt.payload,
+                });
+                consumed += 1;
+            } else if groups.len() >= limit {
+                stopped_early = true;
+                break;
+            } else {
+                groups.push(DedupGroup {
+                    id: pt.id,
+                    score: pt.score,
+                    vec: vec_opt.unwrap_or_default(),
+                    payload: pt.payload,
+                    dups: Vec::new(),
+                });
+                consumed += 1;
+            }
+        }
+        if stopped_early {
+            break;
+        }
+        if batch_len < want {
+            db_exhausted = true;
+            break;
+        }
+        raw_offset = raw_offset.saturating_add(batch_len);
+    }
+
+    let next_offset = offset.saturating_add(consumed);
+    let has_more = stopped_early || !db_exhausted;
+    serialize_dedup_groups(groups, Some(next_offset as u64), Some(has_more))
+}
+
 fn serialize_scored_points(
     points: impl IntoIterator<Item = (PointId, f32, Option<Payload>)>,
     cap_hint: usize,
@@ -969,6 +1122,10 @@ pub unsafe extern "C" fn usy_qd_query(
         let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
         let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let threshold = req.get("threshold").and_then(|v| v.as_f64()).map(|t| t as f32);
+        let dedup_threshold = req
+            .get("dedup_threshold")
+            .and_then(|v| v.as_f64())
+            .filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0);
         let filter = build_filter(req.get("filter"))?;
         let payload_sel = payload_selector(req.get("fields"))?;
 
@@ -1078,6 +1235,18 @@ pub unsafe extern "C" fn usy_qd_query(
                     *x = -*x;
                 }
             }
+            if let Some(dt) = dedup_threshold {
+                return query_single_dedup(
+                    &shard,
+                    qvec.vector,
+                    limit,
+                    offset,
+                    threshold,
+                    filter,
+                    payload_sel,
+                    dt,
+                );
+            }
             let mut b = QueryRequestBuilder::new(limit)
                 .offset(offset)
                 .query(ScoringQuery::Vector(QueryEnum::Nearest(
@@ -1168,8 +1337,77 @@ pub unsafe extern "C" fn usy_qd_query(
             scored.retain(|(_, s)| *s >= t);
         }
         if offset >= scored.len() {
-            return Ok(br#"{"points":[]}"#.to_vec());
+            return Ok(br#"{"points":[],"more":false}"#.to_vec());
         }
+
+        if let Some(dt) = dedup_threshold {
+            let vec_by_id: HashMap<PointId, &[f32]> = candidates
+                .iter()
+                .map(|(id, v)| (*id, v.as_slice()))
+                .collect();
+            let mut groups: Vec<DedupGroup> = Vec::with_capacity(limit);
+            let mut consumed: usize = 0;
+            let mut stopped_early = false;
+            for &(id, score) in &scored[offset..] {
+                let cand_vec = vec_by_id.get(&id).copied();
+                let matched = cand_vec.and_then(|v| {
+                    groups
+                        .iter()
+                        .rposition(|g| !g.vec.is_empty() && dot_f32(v, &g.vec) >= dt)
+                });
+                if let Some(gi) = matched {
+                    groups[gi].dups.push(DedupMember {
+                        id,
+                        score,
+                        payload: None,
+                    });
+                    consumed += 1;
+                } else if groups.len() >= limit {
+                    stopped_early = true;
+                    break;
+                } else {
+                    groups.push(DedupGroup {
+                        id,
+                        score,
+                        vec: cand_vec.map(|v| v.to_vec()).unwrap_or_default(),
+                        payload: None,
+                        dups: Vec::new(),
+                    });
+                    consumed += 1;
+                }
+            }
+
+            let mut page_ids: Vec<PointId> = Vec::with_capacity(consumed);
+            for g in &groups {
+                page_ids.push(g.id);
+                for dup in &g.dups {
+                    page_ids.push(dup.id);
+                }
+            }
+            let records = shard
+                .retrieve(
+                    RetrieveRequestBuilder::new(page_ids)
+                        .with_payload(payload_sel)
+                        .with_vector(WithVector::Bool(false))
+                        .build(),
+                )
+                .map_err(err)?;
+            let mut payload_map: HashMap<PointId, Option<Payload>> =
+                HashMap::with_capacity(records.len());
+            for rec in records {
+                payload_map.insert(rec.id, rec.payload);
+            }
+            for g in &mut groups {
+                g.payload = payload_map.remove(&g.id).flatten();
+                for dup in &mut g.dups {
+                    dup.payload = payload_map.remove(&dup.id).flatten();
+                }
+            }
+            let next_offset = offset.saturating_add(consumed);
+            let has_more = stopped_early || next_offset < scored.len();
+            return serialize_dedup_groups(groups, Some(next_offset as u64), Some(has_more));
+        }
+
         let end = offset.saturating_add(limit).min(scored.len());
         let page = &scored[offset..end];
 
@@ -2234,6 +2472,151 @@ mod tests {
         let mut combined = page1["points"].as_array().unwrap().clone();
         combined.extend(page2["points"].as_array().unwrap().iter().cloned());
         assert_eq!(combined, *full["points"].as_array().unwrap());
+
+        unsafe { usy_qd_free(q) };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dedup_grouping_and_pagination() {
+        let root = std::env::temp_dir().join(format!(
+            "usyseek_dedup_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let ustr = |s: &str| UsyStr {
+            ptr: s.as_ptr(),
+            len: s.len(),
+        };
+        let root_str = root.to_string_lossy().into_owned();
+        let mut buf = usy_buf_empty();
+        let q = unsafe { usy_qd_open(ustr(&root_str), &mut buf) };
+        unsafe { usy_buf_free(buf) };
+        assert!(!q.is_null());
+
+        let coll = "dedup_test";
+        let mut buf = usy_buf_empty();
+        assert_eq!(
+            unsafe { usy_qd_ensure_collection(q, ustr(coll), 4, &mut buf) },
+            0
+        );
+        unsafe { usy_buf_free(buf) };
+
+        let norm = |v: [f32; 4]| -> [f32; 4] {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            [v[0] / n, v[1] / n, v[2] / n, v[3] / n]
+        };
+
+        // 3 groups:
+        // Group A (ids 1, 2, 3): near-identical copies of [1, 0, 0, 0]
+        // Group B (ids 4, 5): near-identical copies of [0.8, 0.6, 0, 0]
+        // Group C (id 6): distinct [0.5, 0, 0.866, 0]
+        let ids: [u64; 6] = [1, 2, 3, 4, 5, 6];
+        let vecs: [[f32; 4]; 6] = [
+            norm([1.0, 0.0, 0.0, 0.0]),
+            norm([0.99, 0.14, 0.0, 0.0]),   // cos ~0.990 with id 1 (clearly < 1.0 in f16, >= 0.98)
+            norm([0.985, 0.0, 0.17, 0.0]),  // cos ~0.985 with id 1 (>= 0.98)
+            norm([0.8, 0.6, 0.0, 0.0]),     // cos 0.8 with id 1
+            norm([0.78, 0.625, 0.05, 0.0]), // cos ~0.998 with id 4, lower score on qvec than id 4
+            norm([0.5, 0.0, 0.866, 0.0]),   // cos 0.5 with id 1
+        ];
+        let flat: Vec<f32> = vecs.iter().flat_map(|v| v.iter().copied()).collect();
+        let payloads = r#"[
+            {"n":"a1.jpg","t":["cat"]},
+            {"n":"a2.jpg","t":["cat"]},
+            {"n":"a3.jpg","t":["cat"]},
+            {"n":"b1.jpg","t":["cat"]},
+            {"n":"b2.jpg","t":["cat"]},
+            {"n":"c1.jpg","t":["cat"]}
+        ]"#;
+        let mut buf = usy_buf_empty();
+        assert_eq!(
+            unsafe {
+                usy_qd_upsert(
+                    q,
+                    ustr(coll),
+                    ids.as_ptr(),
+                    ids.len(),
+                    flat.as_ptr(),
+                    4,
+                    ustr(payloads),
+                    &mut buf,
+                )
+            },
+            0
+        );
+        unsafe { usy_buf_free(buf) };
+
+        let query_json = |vec: &[f32], req: &str| -> Json {
+            let mut b = usy_buf_empty();
+            let rc = unsafe {
+                usy_qd_query(q, ustr(coll), vec.as_ptr(), vec.len(), ustr(req), &mut b)
+            };
+            let s = if b.ptr.is_null() {
+                String::new()
+            } else {
+                String::from_utf8_lossy(unsafe { slice::from_raw_parts(b.ptr, b.len) }).into_owned()
+            };
+            unsafe { usy_buf_free(b) };
+            assert_eq!(rc, 0, "query failed: {s}");
+            serde_json::from_str(&s).unwrap()
+        };
+
+        let qvec = norm([1.0, 0.0, 0.0, 0.0]);
+
+        // 1. Threshold 1.0 disables dedup completely -> all 6 items returned flat, no "d" field
+        let disabled = query_json(
+            &qvec,
+            r#"{"limit":10,"dedup_threshold":1.0,"fields":["n"]}"#,
+        );
+        let pts = disabled["points"].as_array().unwrap();
+        assert_eq!(pts.len(), 6);
+        assert!(pts.iter().all(|p| p.get("d").is_none()));
+
+        // 2. Threshold 0.98 collapses into 3 groups: A (1 + 2 dups), B (4 + 1 dup), C (6 + 0 dups)
+        let grouped = query_json(
+            &qvec,
+            r#"{"limit":10,"dedup_threshold":0.98,"fields":["n"]}"#,
+        );
+        let pts = grouped["points"].as_array().unwrap();
+        assert_eq!(pts.len(), 3, "expected 3 groups, got {pts:?}");
+        assert_eq!(pts[0]["id"], 1);
+        assert_eq!(pts[0]["d"].as_array().unwrap().len(), 2);
+        assert_eq!(pts[1]["id"], 4);
+        assert_eq!(pts[1]["d"].as_array().unwrap().len(), 1);
+        assert_eq!(pts[2]["id"], 6);
+        assert!(pts[2].get("d").is_none());
+        assert_eq!(grouped["more"], false);
+        assert_eq!(grouped["next"], 6);
+
+        // 3. Paginated dedup with limit=2: page 1 gets groups A & B (consuming all 5 raw points)
+        //    and page 2 gets group C starting at offset=5.
+        let p1 = query_json(
+            &qvec,
+            r#"{"limit":2,"offset":0,"dedup_threshold":0.98,"fields":["n"]}"#,
+        );
+        let p1_pts = p1["points"].as_array().unwrap();
+        assert_eq!(p1_pts.len(), 2);
+        assert_eq!(p1_pts[0]["d"].as_array().unwrap().len(), 2);
+        assert_eq!(p1_pts[1]["d"].as_array().unwrap().len(), 1);
+        assert_eq!(p1["more"], true);
+        assert_eq!(p1["next"], 5);
+
+        let p2 = query_json(
+            &qvec,
+            r#"{"limit":2,"offset":5,"dedup_threshold":0.98,"fields":["n"]}"#,
+        );
+        let p2_pts = p2["points"].as_array().unwrap();
+        assert_eq!(p2_pts.len(), 1);
+        assert_eq!(p2_pts[0]["id"], 6);
+        assert_eq!(p2["more"], false);
+        assert_eq!(p2["next"], 6);
 
         unsafe { usy_qd_free(q) };
         let _ = fs::remove_dir_all(&root);

@@ -365,6 +365,9 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         sh.refresh_tags();
         sh.redraw_all();
     };
+    sh.search_settings_changed = [&] {
+        pill.on_search_settings_changed();
+    };
 
     const auto arm_idle_timer = [&] {
         KillTimer(pill.hwnd(), TIMER_IDLE_EXIT);

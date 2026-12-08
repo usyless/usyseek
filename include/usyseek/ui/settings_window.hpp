@@ -179,6 +179,7 @@ public:
 
         const HWND h = hwnd_;
         dragging_scroll_ = false;
+        dragging_dup_slider_ = false;
         in_sizemove_ = false;
         resize_pending_ = false;
         tracking_ = false;
@@ -386,6 +387,7 @@ private:
         IdThumbFit,
         IdThumbDblClick,
         IdPreviewWheelZoom,
+        IdDupThresholdSlider,
         IdThemeChip,
         IdThemeChipDisabled,
         IdNewTheme,
@@ -2111,6 +2113,17 @@ private:
                 draw_button(cv, r, 0, L"Zoom image (Ctrl switches)", IdPreviewWheelZoom, 1, wheel_zoom ? 1 : 0);
             });
 
+            const double dup_thresh = std::clamp(sh_.settings.duplicate_threshold, DUP_MIN, DUP_MAX);
+            const bool dup_off = dup_thresh >= 0.999;
+            std::array<wchar_t, 24> dup_val_buf; // NOLINT(cppcoreguidelines-pro-type-member-init)
+            const int dup_val_len = dup_off
+                ? swprintf_s(dup_val_buf.data(), dup_val_buf.size(), L"Off (1.00)")
+                : swprintf_s(dup_val_buf.data(), dup_val_buf.size(), L"%.2f", dup_thresh);
+            const std::wstring_view dup_val{dup_val_buf.data(), dup_val_len > 0 ? static_cast<size_t>(dup_val_len) : 0u};
+            const std::wstring_view dup_desc = L"Group near-identical images in semantic search results (set to 1.00 to disable)";
+            const float dup_desc_h = cv.measure_height(dup_desc, Font::Caption, rw);
+            const float dup_block_h = 20.0f + 4.0f + dup_desc_h + 6.0f + 24.0f;
+
             // The launcher could not register the shortcut: say so here instead of leaving a dead key
             const bool hotkey_warn = sh_.hotkey_unavailable() && !recording_hotkey_;
             const std::wstring hotkey_msg = ulp::str::concat_strings(
@@ -2125,7 +2138,8 @@ private:
             const float thumbs_y = options_y + options.height(rw) + 16.0f;
             const float dblclick_y = thumbs_y + thumbs.height(rw) + 10.0f;
             const float preview_wheel_y = dblclick_y + dblclick.height(rw) + 10.0f;
-            const float h = preview_wheel_y + preview_wheel.height(rw) + 16.0f - y;
+            const float dup_y = preview_wheel_y + preview_wheel.height(rw) + 14.0f;
+            const float h = dup_y + dup_block_h + 16.0f - y;
             const float next_y = card_begin(cv, x, y, w, h);
 
             const D2D1_RECT_F side = draw_header(cv, lx, y, rw, hd);
@@ -2137,6 +2151,15 @@ private:
             thumbs.draw(lx, thumbs_y, rw);
             dblclick.draw(lx, dblclick_y, rw);
             preview_wheel.draw(lx, preview_wheel_y, rw);
+
+            cv.text(L"Duplicate grouping threshold:", rect(lx, dup_y, rw - 96.0f, 20.0f), Font::SmallSemi, cv.theme().on_surface_variant);
+            cv.text(dup_val, rect(lx + rw - 96.0f, dup_y, 96.0f, 20.0f), Font::MonoSmall,
+                    dup_off ? cv.theme().on_surface_variant : cv.theme().primary, Align::Right);
+            cv.text_wrap(dup_desc, rect(lx, dup_y + 22.0f, rw, dup_desc_h + 2.0f), Font::Caption, cv.theme().on_surface_variant);
+            const D2D1_RECT_F dup_sr = rect(lx, dup_y + 24.0f + dup_desc_h + 4.0f, rw, 24.0f);
+            dup_slider_rect_ = dup_sr;
+            const float dup_ratio = static_cast<float>((dup_thresh - DUP_MIN) / (DUP_MAX - DUP_MIN));
+            ui::draw_slider(cv, target_, sh_.gfx, glass_, hover_alpha(IdDupThresholdSlider), dup_sr, dup_ratio, dragging_dup_slider_, IdDupThresholdSlider);
             y = next_y;
         }
 
@@ -4233,6 +4256,11 @@ private:
                 sh_.save();
                 if (sh_.redraw_all) sh_.redraw_all();
                 break;
+            case IdDupThresholdSlider:
+                dragging_dup_slider_ = true;
+                SetCapture(hwnd_);
+                update_dup_threshold_from_x(p.x);
+                break;
             case IdThemeChip: {
                 const auto& entries = sh_.themes.entries();
                 if (idx >= 0 && static_cast<size_t>(idx) < entries.size()) {
@@ -4896,6 +4924,14 @@ private:
                 }
                 flush();
                 const D2D1_POINT_2F p = to_dip(lp);
+                if (dragging_dup_slider_) {
+                    if ((static_cast<uint16_t>(GetAsyncKeyState(VK_LBUTTON)) & 0x8000u) == 0u) {
+                        finish_dup_slider_drag();
+                    } else {
+                        update_dup_threshold_from_x(p.x);
+                        return 0;
+                    }
+                }
                 if (dragging_scroll_) {
                     if ((static_cast<uint16_t>(GetAsyncKeyState(VK_LBUTTON)) & 0x8000u) == 0u) {
                         dragging_scroll_ = false;
@@ -4978,10 +5014,12 @@ private:
                 on_lbutton_down(to_dip(lp), true);
                 return 0;
             case WM_LBUTTONUP:
+                if (dragging_dup_slider_) finish_dup_slider_drag();
                 dragging_scroll_ = false;
                 release_capture_if_owned();
                 return 0;
             case WM_CAPTURECHANGED:
+                if (dragging_dup_slider_) finish_dup_slider_drag();
                 dragging_scroll_ = false;
                 return 0;
             case DM_POINTERHITTEST:
@@ -5157,7 +5195,33 @@ private:
     D2D1_RECT_F view_rect_{};
     DirectManipulationScroller direct_manip_;
     std::chrono::steady_clock::time_point last_anim_ = std::chrono::steady_clock::now();
+    static constexpr double DUP_MIN = 0.85;
+    static constexpr double DUP_MAX = 1.00;
+    static constexpr double DUP_STEP = 0.01;
+
+    void update_dup_threshold_from_x(float dip_x) {
+        const float track_l = dup_slider_rect_.left + 8.0f;
+        const float track_r = std::max(track_l + 4.0f, dup_slider_rect_.right - 8.0f);
+        const double ratio = std::clamp(static_cast<double>(dip_x - track_l) / static_cast<double>(track_r - track_l), 0.0, 1.0);
+        const double raw = DUP_MIN + (ratio * (DUP_MAX - DUP_MIN));
+        const double snapped = std::clamp(std::round(raw / DUP_STEP) * DUP_STEP, DUP_MIN, DUP_MAX);
+        if (std::abs(snapped - sh_.settings.duplicate_threshold) >= 1e-6) {
+            sh_.settings.duplicate_threshold = snapped;
+            invalidate();
+        }
+    }
+
+    void finish_dup_slider_drag() {
+        dragging_dup_slider_ = false;
+        release_capture_if_owned();
+        sh_.save();
+        if (sh_.search_settings_changed) sh_.search_settings_changed();
+        invalidate();
+    }
+
     bool dragging_scroll_ = false;
+    bool dragging_dup_slider_ = false;
+    D2D1_RECT_F dup_slider_rect_{};
     float drag_y_ = 0.0f, drag_scroll_start_ = 0.0f;
     D2D1_RECT_F scroll_thumb_{};
 

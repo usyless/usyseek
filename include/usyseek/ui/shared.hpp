@@ -96,6 +96,7 @@ struct Shared {
     std::function<void()> on_ui_opened;
     std::function<void()> visibility_changed;
     std::function<void()> settings_changed; // repaint dependants
+    std::function<void()> search_settings_changed; // re-run active search when search-affecting settings change
     std::function<void()> theme_changed;    // re-apply DWM attributes and repaint windows
     std::function<void()> tags_refreshed;
     std::function<void()> db_changed;

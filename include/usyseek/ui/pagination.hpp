@@ -19,6 +19,7 @@ public:
 
     [[nodiscard]] uint64_t next_offset() const noexcept { return next_offset_; }
     [[nodiscard]] size_t unique_count() const noexcept { return seen_ids_.size(); }
+    void mark_seen(uint64_t id) { seen_ids_.insert(id); }
 
     /// Applies one result page in order, forwarding unseen items to `on_accept(elem)`.
     /// Returns false when `ok` is false or an appended page fails to advance `next_offset_`.

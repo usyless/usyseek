@@ -520,6 +520,7 @@ private:
         IdCardDir,
         IdSimilar,
         IdCardPreview,
+        IdGroupToggle,
         IdCardMoreTags,
         IdTagChip,
         IdScrollbar,
@@ -562,6 +563,12 @@ private:
         std::wstring dir_disp;
         float dir_disp_w = -1.0f;
         std::vector<std::wstring> tags_w;
+        uint64_t group_id = 0;         // leader point ID if part of a duplicate group (0 = ungrouped)
+        bool group_leader = false;     // true on the representative card of a group
+        bool group_expanded = false;   // valid on leader: true while copies are expanded inline
+        uint32_t group_pos = 0;        // 1-based position inside group (1 = leader, 2..N = copies)
+        uint32_t group_total = 0;      // total copies in group (>= 2 when grouped)
+        std::vector<DbDupPoint> group_dups; // stored on leader
     };
 
     static Item make_item(DbPoint p) {
@@ -579,8 +586,104 @@ private:
         if (p.p.k == 1 && p.p.d) it.duration_w = format_duration_ms(p.p.d).str();
         it.tags_w.reserve(p.p.t.size());
         for (const auto& t : p.p.t) it.tags_w.push_back(to_wide(t));
+        if (!p.d.empty()) {
+            it.group_id = p.id;
+            it.group_leader = true;
+            it.group_pos = 1;
+            it.group_total = static_cast<uint32_t>(1 + p.d.size());
+            it.group_dups = std::move(p.d);
+        }
         it.pt = std::move(p);
         return it;
+    }
+
+    static Item make_dup_item(const DbDupPoint& dup, uint64_t leader_id, uint32_t pos, uint32_t total) {
+        DbPoint pt;
+        pt.id = dup.id;
+        pt.s = dup.s;
+        pt.p = dup.p;
+        Item it = make_item(std::move(pt));
+        it.group_id = leader_id;
+        it.group_leader = false;
+        it.group_pos = pos;
+        it.group_total = total;
+        return it;
+    }
+
+    static FixedWString<24> group_badge_text(const Item& it) noexcept {
+        FixedWString<24> s;
+        if (it.group_leader) {
+            s.push_back(L'×');
+            s.append(to_fixed_wstr(it.group_total));
+            s.append(it.group_expanded ? L" ▴" : L" ▾");
+        } else if (it.group_id != 0) {
+            s.append(to_fixed_wstr(it.group_pos));
+            s.push_back(L'/');
+            s.append(to_fixed_wstr(it.group_total));
+        }
+        return s;
+    }
+
+    void toggle_group(int idx) {
+        if (idx < 0 || std::cmp_greater_equal(idx, items_.size())) return;
+        const uint64_t gid = items_[idx].group_id;
+        if (gid == 0) return;
+
+        int leader_idx = idx;
+        if (!items_[idx].group_leader) {
+            leader_idx = -1;
+            for (int k = idx - 1; k >= 0; --k) {
+                if (items_[k].group_leader && items_[k].pt.id == gid) {
+                    leader_idx = k;
+                    break;
+                }
+            }
+            if (leader_idx < 0) return;
+        }
+
+        Item& leader = items_[leader_idx];
+        if (leader.group_dups.empty()) return;
+
+        if (!leader.group_expanded) {
+            const uint32_t total = static_cast<uint32_t>(1 + leader.group_dups.size());
+            std::vector<Item> copies;
+            copies.reserve(leader.group_dups.size());
+            for (size_t k = 0; k < leader.group_dups.size(); ++k) {
+                copies.push_back(make_dup_item(leader.group_dups[k], gid, static_cast<uint32_t>(k + 2), total));
+            }
+            const int added = static_cast<int>(copies.size());
+            leader.group_expanded = true;
+            items_.insert(items_.begin() + leader_idx + 1,
+                          std::make_move_iterator(copies.begin()),
+                          std::make_move_iterator(copies.end()));
+            if (focus_ > leader_idx) focus_ += added;
+            if (preview_ > leader_idx) preview_ += added;
+        } else {
+            int count = 0;
+            const int start = leader_idx + 1;
+            while (std::cmp_less(start + count, items_.size()) &&
+                   items_[start + count].group_id == gid &&
+                   !items_[start + count].group_leader) {
+                selected_.erase(items_[start + count].pt.id);
+                ++count;
+            }
+            if (count > 0) {
+                if (preview_ >= start && preview_ < start + count) {
+                    close_preview(false);
+                } else if (preview_ >= start + count) {
+                    preview_ -= count;
+                }
+                if (focus_ >= start && focus_ < start + count) {
+                    focus_ = leader_idx;
+                } else if (focus_ >= start + count) {
+                    focus_ -= count;
+                }
+                items_.erase(items_.begin() + start, items_.begin() + start + count);
+            }
+            items_[leader_idx].group_expanded = false;
+        }
+        apply_height();
+        invalidate();
     }
 
     [[nodiscard]] static std::wstring item_path(const Item& it)  { return to_wide(it.pt.p.p); }
@@ -794,12 +897,12 @@ private:
 
         for (const int card_idx : touched_cards_scratch_) {
             std::erase_if(hits, [card_idx](const Hit& h) {
-                return h.index == card_idx && (h.id == IdSimilar || h.id == IdCardPreview);
+                return h.index == card_idx && (h.id == IdSimilar || h.id == IdCardPreview || h.id == IdGroupToggle);
             });
 
             overlays_scratch_.clear();
             for (const Hit& ph : partial_hits) {
-                if (ph.index == card_idx && (ph.id == IdSimilar || ph.id == IdCardPreview)) {
+                if (ph.index == card_idx && (ph.id == IdSimilar || ph.id == IdCardPreview || ph.id == IdGroupToggle)) {
                     const bool dup = std::ranges::any_of(overlays_scratch_, [&](const Hit& ex) {
                         return ex.id == ph.id && ex.index == ph.index;
                     });
@@ -1056,7 +1159,10 @@ public:
         const bool keep_more = pagination_.apply_page(
             r->points, r->append, r->error.empty(), r->next_offset,
             [](const DbPoint& p) { return p.id; },
-            [&](DbPoint&& p) { items_.push_back(make_item(std::move(p))); });
+            [&](DbPoint&& p) {
+                for (const auto& dup : p.d) pagination_.mark_seen(dup.id);
+                items_.push_back(make_item(std::move(p)));
+            });
         if (!keep_more) has_more_ = false;
         apply_height();
         invalidate();
@@ -1085,6 +1191,10 @@ public:
     /// The database reopened after indexing or was cleared/dropped: refresh the active query so results stay current.
     void on_database_changed() {
         sh_.thumbs.clear_failed();
+        on_search_settings_changed();
+    }
+
+    void on_search_settings_changed() {
         if (trim(field_.text).empty()) {
             results_stale_ = false;
             return;
@@ -1353,6 +1463,19 @@ private:
                             : L"Preview (Space)";
                 return true;
             case IdSimilar: title = L"Find similar (Ctrl+S)"; return true;
+            case IdGroupToggle:
+                if (idx >= 0 && std::cmp_less(idx, items_.size()) && items_[idx].group_id != 0) {
+                    const Item& it = items_[idx];
+                    if (it.group_leader) {
+                        title = it.group_expanded
+                            ? ulp::str::concat_strings(L"Collapse ", to_fixed_wstr(it.group_total), L" similar copies")
+                            : ulp::str::concat_strings(L"Show all ", to_fixed_wstr(it.group_total), L" similar copies");
+                    } else {
+                        title = ulp::str::concat_strings(L"Copy ", to_fixed_wstr(it.group_pos), L" of ", to_fixed_wstr(it.group_total), L" — click to collapse");
+                    }
+                    return true;
+                }
+                return false;
             case IdCardName:
             case IdCardDir:
                 if (idx >= 0 && std::cmp_less(idx, items_.size())) {
@@ -2230,20 +2353,24 @@ private:
         const bool dark = cv.theme().dark_mode;
         const float crad = cv.theme().card_radius;
         const float trad = cv.theme().thumb_radius;
+        const bool in_expanded_group = it.group_id != 0 && (!it.group_leader || it.group_expanded);
         if (glass_ui) {
             const D2D1_COLOR_F card_fill = with_alpha(lerp_color(cv.theme().surface_low, cv.theme().surface_high, ha),
                                                       dark ? lerp(0.28f, 0.40f, ha) : lerp(0.38f, 0.52f, ha));
             const D2D1_COLOR_F card_border = sel
                 ? cv.theme().primary
                 : (focus ? with_alpha(cv.theme().primary, 0.72f)
-                         : with_alpha(hex(0xffffff), dark ? lerp(0.18f, 0.36f, ha) : lerp(0.55f, 0.85f, ha)));
-            draw_glass_box(cv, r, crad, card_fill, card_border, sel ? 2.0f : 1.0f);
+                         : (in_expanded_group ? with_alpha(cv.theme().primary, lerp(0.42f, 0.68f, ha))
+                                              : with_alpha(hex(0xffffff), dark ? lerp(0.18f, 0.36f, ha) : lerp(0.55f, 0.85f, ha))));
+            draw_glass_box(cv, r, crad, card_fill, card_border, sel ? 2.0f : (in_expanded_group ? 1.5f : 1.0f));
         } else {
             cv.fill_round(r, crad, with_alpha(lerp_color(cv.theme().surface_low, cv.theme().surface_high, ha), 0.92f));
             if (sel) {
                 cv.stroke_round(r, crad, cv.theme().primary, 2.0f);
             } else if (focus) {
                 cv.stroke_round(r, crad, with_alpha(cv.theme().primary, 0.6f), 1.0f);
+            } else if (in_expanded_group) {
+                cv.stroke_round(r, crad, with_alpha(cv.theme().primary, lerp(0.38f, 0.65f, ha)), 1.5f);
             } else {
                 cv.stroke_round(r, crad, with_alpha(cv.theme().outline_variant, lerp(0.45f, 0.9f, ha)));
             }
@@ -2286,6 +2413,22 @@ private:
             const float dw = cv.measure(it.duration_w, Font::Caption);
             const D2D1_RECT_F b = rect(tr.right - dw - 34, tr.bottom - 30, dw + 26, 22);
             cv.fill_round(b, std::min(11.0f, offset_radius(cv.theme().button_radius, 1.0f)), hex(0x000000, 0.62f));
+        }
+        if (it.group_id != 0) {
+            const auto lbl = group_badge_text(it);
+            const float gw = cv.measure(lbl, Font::Caption) + 14.0f;
+            const D2D1_RECT_F gb = rect(tr.left + 8, tr.top + 8, gw, 22);
+            const float gha = hover_.alpha(IdGroupToggle, i);
+            const float grad = std::min(11.0f, offset_radius(cv.theme().button_radius, 1.0f));
+            const bool active_grp = !it.group_leader || it.group_expanded;
+            const D2D1_COLOR_F bg = active_grp
+                ? lerp_color(with_alpha(cv.theme().primary, 0.85f), cv.theme().primary_hover, gha)
+                : lerp_color(hex(0x000000, 0.66f), with_alpha(cv.theme().primary, 0.92f), gha);
+            cv.fill_round(gb, grad, bg);
+            if (!active_grp && gha > 0.01f) {
+                cv.stroke_round(gb, grad, with_alpha(hex(0xffffff), 0.35f * gha));
+            }
+            cv.hit(gb, IdGroupToggle, i);
         }
         if (ha > 0.002f) {
             const Canvas::ScopedOpacity op{cv, ha};
@@ -2352,6 +2495,13 @@ private:
             const D2D1_RECT_F b = rect(tr.right - dw - 34, tr.bottom - 30, dw + 26, 22);
             cv.icon(glyph::play, rect(b.left + 6, b.top, 14, 22), hex(0xffffff), Font::IconSmall);
             cv.text(dur, rect(b.left + 21, b.top, dw + 2, 22), Font::Caption, hex(0xffffff));
+        }
+        if (it.group_id != 0) {
+            const auto lbl = group_badge_text(it);
+            const float gw = cv.measure(lbl, Font::Caption) + 14.0f;
+            const D2D1_RECT_F gb = rect(tr.left + 8, tr.top + 8, gw, 22);
+            const bool active_grp = !it.group_leader || it.group_expanded;
+            cv.text(lbl, gb, Font::Caption, active_grp ? cv.theme().on_primary : hex(0xffffff), Align::Center);
         }
         if (ha > 0.002f) {
             const Canvas::ScopedOpacity op{cv, ha};
@@ -4695,6 +4845,7 @@ private:
             case IdFullscreen: toggle_fullscreen(); return;
             case IdClose: hide(); return;
             case IdSimilar: find_similar(items_[idx]); return;
+            case IdGroupToggle: toggle_group(idx); return;
             case IdCardPreview:
                 if (parse_thumb_dblclick(sh_.settings.thumb_dblclick) == ThumbDblClick::Preview) {
                     open_item_file(item_path(items_[idx]));

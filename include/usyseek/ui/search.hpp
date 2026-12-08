@@ -902,6 +902,9 @@ private:
             QueryRequest qr;
             qr.limit = PAGE;
             qr.offset = r.offset;
+            if (std::isfinite(s.duplicate_threshold) && s.duplicate_threshold > 0.0 && s.duplicate_threshold < 1.0) {
+                qr.dedup_threshold = s.duplicate_threshold;
+            }
             qr.fields = fields;
             qr.tag_refs = q.tag_refs;
             qr.not_tag_refs = q.not_tag_refs;
@@ -945,12 +948,28 @@ private:
                 return res;
             }
             const uint64_t raw_count = pts->points.size();
-            res->has_more = raw_count >= PAGE;
-            res->next_offset = r.offset > (std::numeric_limits<uint64_t>::max() - raw_count)
-                ? std::numeric_limits<uint64_t>::max()
-                : (r.offset + raw_count);
+            res->has_more = pts->more.value_or(raw_count >= PAGE);
+            if (pts->next) {
+                res->next_offset = *pts->next;
+            } else {
+                res->next_offset = r.offset > (std::numeric_limits<uint64_t>::max() - raw_count)
+                    ? std::numeric_limits<uint64_t>::max()
+                    : (r.offset + raw_count);
+            }
             res->points = std::move(pts->points);
-            if (self_id) std::erase_if(res->points, [&](const DbPoint& p) noexcept { return p.id == *self_id; });
+            if (self_id) {
+                for (auto& pt : res->points) {
+                    std::erase_if(pt.d, [&](const DbDupPoint& dup) noexcept { return dup.id == *self_id; });
+                    if (pt.id == *self_id && !pt.d.empty()) {
+                        DbDupPoint promoted = std::move(pt.d.front());
+                        pt.d.erase(pt.d.begin());
+                        pt.id = promoted.id;
+                        pt.s = promoted.s;
+                        pt.p = std::move(promoted.p);
+                    }
+                }
+                std::erase_if(res->points, [&](const DbPoint& p) noexcept { return p.id == *self_id; });
+            }
         } else {
             // Filter-only queries: newest first
             if (r.offset > (std::numeric_limits<uint64_t>::max() - PAGE)) {

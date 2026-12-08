@@ -55,15 +55,23 @@ struct MediaPayload {
     std::vector<std::string> a;    // ancestor directories (normalised)
 };
 
-struct DbPoint {
+struct DbDupPoint {
     uint64_t id = 0;
     float s = 0.0f;
     MediaPayload p;
 };
 
+struct DbPoint {
+    uint64_t id = 0;
+    float s = 0.0f;
+    MediaPayload p;
+    std::vector<DbDupPoint> d; // grouped near-duplicate copies (empty when ungrouped)
+};
+
 struct DbPoints {
     std::vector<DbPoint> points;
     std::optional<uint64_t> next;
+    std::optional<bool> more;
 };
 
 struct TagCount {
@@ -84,6 +92,7 @@ struct QueryRequest {
     uint64_t limit = 100;
     uint64_t offset = 0;
     std::optional<float> threshold;
+    std::optional<double> dedup_threshold;
     std::optional<uint64_t> id;
     std::optional<DbFilter> filter;
     std::span<const std::string_view> fields;

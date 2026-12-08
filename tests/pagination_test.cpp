@@ -56,6 +56,15 @@ void run_pagination_tests() {
     CHECK(items.empty());
     CHECK(tr.unique_count() == 0);
     CHECK(tr.next_offset() == 0);
+
+    // 7. mark_seen prevents grouped duplicate IDs from reappearing on later pages.
+    items.clear();
+    CHECK(push_page({100}, false, true, 3));
+    tr.mark_seen(101);
+    tr.mark_seen(102);
+    CHECK(push_page({101, 102, 200}, true, true, 6));
+    CHECK(items == (std::vector<uint64_t>{100, 200}));
+    CHECK(tr.unique_count() == 4);
 }
 
 } // namespace
