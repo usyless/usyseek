@@ -4352,7 +4352,7 @@ private:
 
         // Title bar: name and folder, position, zoom badge, actions
         float x = bounds.right - 12;
-        const float cy = bounds.top + (PV_TOP / 2.0f) + 4.0f;
+        const float cy = bounds.top + (PV_TOP / 2.0f);
         const auto btn = [&](wchar_t g, int id) {
             x -= 36;
             icon_button(cv, rect(x, cy - 18, 36, 36), g, id);
@@ -4418,10 +4418,10 @@ private:
             pv_dir_disp_w_ = path_w;
             pv_dir_disp_id_ = it.pt.id;
         }
-        cv.text(it.name, D2D1::RectF(bounds.left + 18, bounds.top + 17, x - 16, bounds.top + 37), Font::BodySemi, cv.theme().on_surface);
-        cv.text(pv_dir_disp_, D2D1::RectF(bounds.left + 18, bounds.top + 37, x - 16, bounds.top + 54), Font::MonoSmall, cv.theme().outline);
+        cv.text(it.name, D2D1::RectF(bounds.left + 18, cy - 19, x - 16, cy + 1), Font::BodySemi, cv.theme().on_surface);
+        cv.text(pv_dir_disp_, D2D1::RectF(bounds.left + 18, cy + 1, x - 16, cy + 18), Font::MonoSmall, cv.theme().outline);
         if (cv.measure(it.name, Font::BodySemi) > path_w || cv.measure(it.dir, Font::MonoSmall) > path_w) {
-            cv.hit(D2D1::RectF(bounds.left + 18, bounds.top + 17, x - 16, bounds.top + 54), IdPvPath, preview_);
+            cv.hit(D2D1::RectF(bounds.left + 18, cy - 19, x - 16, cy + 18), IdPvPath, preview_);
         }
 
         // Footer: size, date, duration
