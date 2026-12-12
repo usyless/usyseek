@@ -197,7 +197,7 @@ public:
         KillTimer(h, TIMER_CARET);
         KillTimer(h, TIMER_POLL);
         KillTimer(h, TIMER_DEVICE);
-        KillTimer(h, TIMER_GLASS);
+        set_glass_timer(false);
         atomic_hwnd_.store(nullptr, std::memory_order_release);
         redraw_posted_.store(false, std::memory_order_release);
 
@@ -223,7 +223,7 @@ public:
     void on_display_suspend_changed(bool suspended) {
         if (!hwnd_) return;
         if (suspended) {
-            KillTimer(hwnd_, TIMER_GLASS);
+            set_glass_timer(false);
             glass_.invalidate_backdrop();
             return;
         }
@@ -248,6 +248,11 @@ public:
             use_vsync,
             [this] noexcept { return wants_vsync_frame(); },
             [this](bool vsync) { return render(false, false, !vsync); });
+    }
+
+    void set_modal_sizemove(bool active) noexcept {
+        modal_sizemove_ = active;
+        sync_glass_timer();
     }
 
     /// Asks for a repaint; calls made before the next WM_PAINT collapse into one frame, and input is handled first.
@@ -357,7 +362,9 @@ public:
         if (!ok) recover();
         last_tooltip_dirty_ = curr_tip_dirty;
         rendering_ = false;
-        anim_active_ = live_visible() && anim;
+        const bool glass_burst = glass_active() && !modal_sizemove_ && !sh_.display_suspended && !sh_.test_mode && glass_.wants_vsync_burst();
+        anim_active_ = live_visible() && (anim || glass_burst);
+        if (glass_active()) sync_glass_timer();
         if (did_pace && !from_drag_pump && sh_.on_drag_paced) sh_.on_drag_paced(hwnd_);
         return ok && will_present;
     }
@@ -4668,6 +4675,40 @@ private:
         sync_caret_timer(false);
     }
 
+    void set_glass_timer(bool active, bool force_refresh = false) noexcept {
+        if (!hwnd_) {
+            glass_timer_active_ = false;
+            return;
+        }
+        if (active) {
+            if (!glass_timer_active_ || force_refresh) {
+                SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+                glass_timer_active_ = true;
+            }
+        } else if (glass_timer_active_) {
+            KillTimer(hwnd_, TIMER_GLASS);
+            glass_timer_active_ = false;
+        }
+    }
+
+    void sync_glass_timer(bool force_refresh = false) noexcept {
+        if (!hwnd_) {
+            glass_timer_active_ = false;
+            return;
+        }
+        if (!live_visible() || !glass_active() || sh_.test_mode || sh_.display_suspended) {
+            set_glass_timer(false);
+            glass_.clear_vsync_burst();
+            return;
+        }
+        if (!modal_sizemove_ && glass_.wants_vsync_burst()) {
+            set_glass_timer(false);
+            if (!anim_active_) start_anim();
+            return;
+        }
+        set_glass_timer(true, force_refresh);
+    }
+
     void sync_live_timers() noexcept {
         if (!hwnd_) return;
         const bool live = live_visible();
@@ -4676,11 +4717,7 @@ private:
         } else {
             KillTimer(hwnd_, TIMER_POLL);
         }
-        if (live && glass_active() && !sh_.test_mode && !sh_.display_suspended) {
-            SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
-        } else {
-            KillTimer(hwnd_, TIMER_GLASS);
-        }
+        sync_glass_timer(true);
     }
 
     void sync_caret_timer(bool reset_on = true) noexcept {
@@ -5149,12 +5186,17 @@ private:
                     }
                     case TIMER_GLASS:
                         if (!glass_active() || !live_visible()) {
-                            KillTimer(hwnd_, TIMER_GLASS);
+                            set_glass_timer(false);
                             return 0;
                         }
                         if (glass_.poll_desktop(sh_.desktop_dupl, sh_.gfx, hwnd_)) {
                             full_dirty_ = true;
-                            invalidate();
+                            if (!modal_sizemove_ && !sh_.display_suspended && !sh_.test_mode) {
+                                sync_glass_timer();
+                            } else {
+                                (void)render(false, false, true);
+                                ValidateRect(hwnd_, nullptr);
+                            }
                         }
                         return 0;
                     default:
@@ -5174,7 +5216,7 @@ private:
                 KillTimer(hwnd_, TIMER_POLL);
                 KillTimer(hwnd_, TIMER_DEVICE);
                 KillTimer(hwnd_, TIMER_TOOLTIP);
-                KillTimer(hwnd_, TIMER_GLASS);
+                set_glass_timer(false);
                 return 0;
             default:
                 break;
@@ -5233,6 +5275,8 @@ private:
     bool window_active_ = false;
     bool anim_active_ = false;
     bool in_sizemove_ = false;
+    bool modal_sizemove_ = false;
+    bool glass_timer_active_ = false;
     bool resize_pending_ = false;
 
     float scroll_ = 0.0f, target_scroll_ = 0.0f, content_h_ = 0.0f;

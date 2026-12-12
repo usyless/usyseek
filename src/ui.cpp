@@ -356,6 +356,8 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
     };
     sh.on_modal_sizemove = [&](bool active) {
         pill.set_modal_sizemove(active);
+        settings_win.set_modal_sizemove(active);
+        theme_editor_win.set_modal_sizemove(active);
     };
     sh.theme_changed = [&] {
         pill.apply_theme();

@@ -93,6 +93,7 @@ public:
     void set_modal_sizemove(bool active) noexcept {
         modal_sizemove_ = active;
         sync_preview_timers();
+        sync_glass_timer();
     }
 
     WindowTarget& target() noexcept { return target_; }
@@ -100,14 +101,12 @@ public:
     void on_display_suspend_changed(bool suspended) {
         if (!hwnd_) return;
         if (suspended) {
-            KillTimer(hwnd_, TIMER_GLASS);
+            set_glass_timer(false);
             glass_.invalidate_backdrop();
             return;
         }
         if (visible() && !fading_out_) {
-            if (glass_active() && !sh_.test_mode) {
-                SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
-            }
+            sync_glass_timer(true);
             sync_preview_timers();
             if (sh_.gfx.adapter_stale(hwnd_)) {
                 recover();
@@ -121,11 +120,9 @@ public:
     void apply_theme() {
         target_.set_liquid_glass(glass_active());
         if (glass_active()) {
-            if (visible() && !fading_out_ && !sh_.test_mode && !sh_.display_suspended) {
-                SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
-            }
+            sync_glass_timer(true);
         } else {
-            KillTimer(hwnd_, TIMER_GLASS);
+            set_glass_timer(false);
             glass_.release();
             sh_.desktop_dupl.reset();
         }
@@ -182,9 +179,7 @@ public:
             run_search(0);
         }
         SetTimer(hwnd_, TIMER_STATUS, 1000, nullptr);
-        if (glass_active() && !sh_.test_mode && !sh_.display_suspended) {
-            SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
-        }
+        sync_glass_timer(true);
         if (sh_.visibility_changed) sh_.visibility_changed();
         full_dirty_ = true;
         pending_dirty_.clear();
@@ -223,7 +218,7 @@ public:
         KillTimer(hwnd_, TIMER_DEVICE);
         KillTimer(hwnd_, TIMER_FADE);
         KillTimer(hwnd_, TIMER_GIF);
-        KillTimer(hwnd_, TIMER_GLASS);
+        set_glass_timer(false);
         set_video_timer(false);
         release_capture_if_owned();
         dragging_seek_ = false;
@@ -274,7 +269,7 @@ public:
         KillTimer(hwnd_, TIMER_DEBOUNCE);
         KillTimer(hwnd_, TIMER_STATUS);
         KillTimer(hwnd_, TIMER_GIF);
-        KillTimer(hwnd_, TIMER_GLASS);
+        set_glass_timer(false);
         set_video_timer(false);
         gif_.set_playing(false);
         video_.suspend();
@@ -496,7 +491,9 @@ public:
         if (!drew_full && !partial_hits_.empty()) sync_card_overlay_hits(hits_, partial_hits_);
         last_tooltip_dirty_ = curr_tip_dirty;
         rendering_ = false;
-        anim_active_ = visible() && !fading_out_ && (anim || searching_ || loading_more_ || (video_playing && !modal_sizemove_));
+        const bool glass_burst = glass_active() && !modal_sizemove_ && !sh_.display_suspended && !sh_.test_mode && glass_.wants_vsync_burst();
+        anim_active_ = visible() && !fading_out_ && (anim || searching_ || loading_more_ || (video_playing && !modal_sizemove_) || glass_burst);
+        if (glass_active()) sync_glass_timer();
         if (did_pace && !from_drag_pump && sh_.on_drag_paced) sh_.on_drag_paced(hwnd_);
         return ok && will_present;
     }
@@ -3793,6 +3790,40 @@ private:
         return true;
     }
 
+    void set_glass_timer(bool active, bool force_refresh = false) noexcept {
+        if (!hwnd_) {
+            glass_timer_active_ = false;
+            return;
+        }
+        if (active) {
+            if (!glass_timer_active_ || force_refresh) {
+                SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+                glass_timer_active_ = true;
+            }
+        } else if (glass_timer_active_) {
+            KillTimer(hwnd_, TIMER_GLASS);
+            glass_timer_active_ = false;
+        }
+    }
+
+    void sync_glass_timer(bool force_refresh = false) noexcept {
+        if (!hwnd_) {
+            glass_timer_active_ = false;
+            return;
+        }
+        if (!visible() || fading_out_ || !glass_active() || sh_.test_mode || sh_.display_suspended) {
+            set_glass_timer(false);
+            glass_.clear_vsync_burst();
+            return;
+        }
+        if (!modal_sizemove_ && glass_.wants_vsync_burst()) {
+            set_glass_timer(false);
+            if (!anim_active_) start_anim();
+            return;
+        }
+        set_glass_timer(true, force_refresh);
+    }
+
     void set_video_timer(bool active) noexcept {
         if (!hwnd_) {
             video_timer_active_ = false;
@@ -5716,20 +5747,26 @@ private:
             case WM_ENTERSIZEMOVE:
                 in_sizemove_ = true;
                 resize_pending_ = false;
-                set_modal_sizemove(true);
+                if (sh_.on_modal_sizemove) {
+                    sh_.on_modal_sizemove(true);
+                } else {
+                    set_modal_sizemove(true);
+                }
                 if (glass_active()) glass_.set_sizemove(true, sh_.desktop_dupl, sh_.gfx);
                 return 0;
             case WM_EXITSIZEMOVE:
                 in_sizemove_ = false;
                 resize_pending_ = false;
-                set_modal_sizemove(false);
+                if (sh_.on_modal_sizemove) {
+                    sh_.on_modal_sizemove(false);
+                } else {
+                    set_modal_sizemove(false);
+                }
                 glass_.set_sizemove(false, sh_.desktop_dupl, sh_.gfx); // unconditional: always balance the freeze
                 if (!fullscreen_) (void)ensure_on_screen();
                 save_rect();
                 if (sh_.gfx.adapter_stale(hwnd_)) recover();
-                if (glass_active() && visible() && !fading_out_ && !sh_.test_mode && !sh_.display_suspended) {
-                    SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
-                }
+                sync_glass_timer(true);
                 if (video_timer_active_) {
                     SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
                 }
@@ -5748,9 +5785,7 @@ private:
                     } else {
                         (void)target_.sync_hdr(true);
                     }
-                    if (glass_active() && !fading_out_ && !sh_.test_mode && !sh_.display_suspended) {
-                        SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
-                    }
+                    sync_glass_timer(true);
                     if (video_timer_active_) {
                         SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
                     }
@@ -6015,12 +6050,17 @@ private:
                     case TIMER_VIDEO: on_video_timer(); return 0;
                     case TIMER_GLASS:
                         if (!glass_active() || !visible() || fading_out_) {
-                            KillTimer(hwnd_, TIMER_GLASS);
+                            set_glass_timer(false);
                             return 0;
                         }
                         if (glass_.poll_desktop(sh_.desktop_dupl, sh_.gfx, hwnd_)) {
                             full_dirty_ = true;
-                            invalidate();
+                            if (!modal_sizemove_ && !sh_.display_suspended && !sh_.test_mode) {
+                                sync_glass_timer();
+                            } else {
+                                (void)render(false, true);
+                                ValidateRect(hwnd_, nullptr);
+                            }
                         }
                         return 0;
                     default:
@@ -6058,7 +6098,7 @@ private:
                 KillTimer(hwnd_, TIMER_TOOLTIP);
                 KillTimer(hwnd_, TIMER_GIF);
                 KillTimer(hwnd_, TIMER_VIDEO);
-                KillTimer(hwnd_, TIMER_GLASS);
+                set_glass_timer(false);
                 video_timer_active_ = false;
                 return 0;
             default: break;
@@ -6139,6 +6179,7 @@ private:
     UINT restore_dpi_ = 96;
     bool in_sizemove_ = false;
     bool modal_sizemove_ = false;
+    bool glass_timer_active_ = false;
     bool resize_pending_ = false;
 
     bool menu_open_ = false;

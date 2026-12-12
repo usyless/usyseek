@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -1884,6 +1885,7 @@ public:
         scene_content_w_ = scene_content_h_ = 0;
         end_drag();
         sizemove_ = false;
+        backdrop_burst_active_ = false;
         win_bmp_w_ = win_bmp_h_ = 0;
         cached_glass_w_ = cached_glass_h_ = 0;
         scene_w_ = scene_h_ = 0;
@@ -1899,6 +1901,7 @@ public:
         views_.clear();
         cached_glass_valid_ = false;
         last_probe_valid_ = false;
+        backdrop_burst_active_ = false;
         seeded_gdi_ = false;
         gdi_pw_ = gdi_ph_ = 0;
         ++backdrop_ver_;
@@ -1919,6 +1922,18 @@ public:
     [[nodiscard]] POINT last_rendered_origin() const noexcept { return last_rendered_origin_; }
     [[nodiscard]] bool has_cached_desktop_glass() const noexcept { return cached_glass_valid_ && cached_glass_bmp_ != nullptr; }
 
+    /// True while a recent backdrop change behind this window should stay promoted to full-rate VSync polling.
+    [[nodiscard]] bool wants_vsync_burst(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) noexcept {
+        if (!backdrop_burst_active_) return false;
+        if (now - last_backdrop_change_ >= VSYNC_BURST_HOLD) {
+            backdrop_burst_active_ = false;
+            return false;
+        }
+        return true;
+    }
+
+    void clear_vsync_burst() noexcept { backdrop_burst_active_ = false; }
+
     bool poll_desktop(DesktopDuplicator& dupl, Gfx& gfx, HWND hwnd) {
         if (!hwnd) return false;
         RECT crc{};
@@ -1929,7 +1944,12 @@ public:
         if (!ClientToScreen(hwnd, &origin)) return false;
         const auto clear_outs = wil::scope_exit([&] { outs_.clear(); });
         const auto [ok, changed] = sync_dupl_state(dupl, gfx, hwnd, pw, ph, origin, !sizemove_);
-        return ok && changed;
+        if (ok && changed) {
+            last_backdrop_change_ = std::chrono::steady_clock::now();
+            backdrop_burst_active_ = true;
+            return true;
+        }
+        return false;
     }
 
     /// Draws the live monitor desktop behind `hwnd` through the Liquid Glass shader across `panel_rect`.
@@ -1954,7 +1974,10 @@ public:
         const bool allow_probe = !sizemove_ && !origin_override_ && last_probe_valid_ &&
                                  last_probe_origin_.x == origin.x && last_probe_origin_.y == origin.y &&
                                  last_probe_pw_ == pw && last_probe_ph_ == ph;
-        const auto [use_dupl, _] = sync_dupl_state(dupl, gfx, hwnd, pw, ph, origin, allow_probe);
+        const auto [use_dupl, dupl_changed] = sync_dupl_state(dupl, gfx, hwnd, pw, ph, origin, allow_probe);
+        if (use_dupl && dupl_changed && backdrop_burst_active_ && !sizemove_) {
+            last_backdrop_change_ = std::chrono::steady_clock::now();
+        }
 
         GlassStyle s = style;
         s.force_opaque = true;
@@ -2947,7 +2970,10 @@ private:
     LensFx desktop_fx_;
     std::vector<LensFx> lens_pool_;
     size_t lens_cursor_ = 0;
+    static constexpr auto VSYNC_BURST_HOLD = std::chrono::milliseconds{300};
     bool last_probe_valid_ = false;
+    bool backdrop_burst_active_ = false;
+    std::chrono::steady_clock::time_point last_backdrop_change_{};
     POINT last_probe_origin_{.x = LONG_MIN, .y = LONG_MIN};
     UINT last_probe_pw_ = 0, last_probe_ph_ = 0;
     uint64_t backdrop_ver_ = 0;
