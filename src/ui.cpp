@@ -229,7 +229,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         MessageBoxW(nullptr, L"Failed to initialize Direct3D / Direct2D graphics.", APP_NAME, MB_ICONERROR | MB_OK);
         return 1;
     }
-    if (!sh.fonts.init(sh.gfx.dwrite())) {
+    if (!sh.fonts.init(sh.gfx.dwrite(), sh.sys_prefs.text_scale)) {
         MessageBoxW(nullptr, L"Failed to initialize DirectWrite fonts.", APP_NAME, MB_ICONERROR | MB_OK);
         return 1;
     }
@@ -358,6 +358,11 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         pill.apply_theme();
         settings_win.apply_theme();
         theme_editor_win.apply_theme();
+    };
+    sh.display_suspend_changed = [&](bool suspended) {
+        pill.on_display_suspend_changed(suspended);
+        settings_win.on_display_suspend_changed(suspended);
+        theme_editor_win.on_display_suspend_changed(suspended);
     };
     sh.settings_changed = [&] {
         sh.engine.encoder().load_async(to_wide(sh.settings.model_dir), sh.settings.model_name);

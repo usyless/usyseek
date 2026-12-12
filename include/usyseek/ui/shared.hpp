@@ -13,6 +13,7 @@
 #include <usyseek/updater.hpp>
 
 #include <usylibpp/ui/drag_drop.hpp>
+#include <usylibpp/ui/system_events.hpp>
 
 #include <atomic>
 #include <dwmapi.h>
@@ -62,6 +63,8 @@ struct Shared {
     Gfx gfx;
     DesktopDuplicator desktop_dupl;
     Fonts fonts;
+    usylibpp::ui::SystemUiPrefs sys_prefs = usylibpp::ui::SystemUiPrefs::query();
+    bool display_suspended = false;
     Settings settings;
     ThemeCatalog themes;
     Theme theme = theme_dark();
@@ -102,6 +105,24 @@ struct Shared {
     std::function<void()> db_changed;
     std::function<void()> redraw_all;
     std::function<void(HWND)> on_drag_paced;
+    std::function<void(bool)> display_suspend_changed;
+
+    bool refresh_system_prefs() {
+        const auto next = usylibpp::ui::SystemUiPrefs::query();
+        if (next == sys_prefs) return false;
+        sys_prefs = next;
+        (void)fonts.reapply_text_scale(sys_prefs.text_scale);
+        return true;
+    }
+
+    void set_display_suspended(bool suspended) {
+        if (display_suspended == suspended) return;
+        display_suspended = suspended;
+        if (suspended) {
+            desktop_dupl.reset();
+        }
+        if (display_suspend_changed) display_suspend_changed(suspended);
+    }
 
     /// Runs `fn` on the UI thread (safe from any thread).
     void call(std::function<void()> fn) {

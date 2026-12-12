@@ -220,6 +220,24 @@ public:
         invalidate();
     }
 
+    void on_display_suspend_changed(bool suspended) {
+        if (!hwnd_) return;
+        if (suspended) {
+            KillTimer(hwnd_, TIMER_GLASS);
+            glass_.invalidate_backdrop();
+            return;
+        }
+        if (visible()) {
+            sync_live_timers();
+            if (sh_.gfx.adapter_stale(hwnd_)) {
+                recover();
+            } else {
+                (void)target_.sync_hdr(true);
+                invalidate();
+            }
+        }
+    }
+
     /// Asks for a repaint; calls made before the next WM_PAINT collapse into one frame, and input is handled first.
     void invalidate() noexcept {
         dirty_ = true;
@@ -3539,7 +3557,8 @@ private:
 
     bool step_anim() {
         const auto now = std::chrono::steady_clock::now();
-        const float dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
+        const float raw_dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
+        const float dt = sh_.sys_prefs.animations_enabled ? raw_dt : 10.0f;
         last_anim_ = now;
         bool moving = false;
         const DirectManipulationDelta dm = direct_manip_.update();
@@ -4642,8 +4661,8 @@ private:
         } else {
             KillTimer(hwnd_, TIMER_POLL);
         }
-        if (live && glass_active() && !sh_.test_mode) {
-            SetTimer(hwnd_, TIMER_GLASS, 16, nullptr);
+        if (live && glass_active() && !sh_.test_mode && !sh_.display_suspended) {
+            SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
         } else {
             KillTimer(hwnd_, TIMER_GLASS);
         }
@@ -4835,6 +4854,7 @@ private:
                 ensure_window_on_screen(hwnd_);
                 if (glass_active()) {
                     if (sh_.gfx.adapter_stale(hwnd_)) recover();
+                    sync_live_timers();
                     (void)poll_status();
                     full_dirty_ = true;
                     render();
@@ -4855,6 +4875,7 @@ private:
                     } else {
                         (void)target_.sync_hdr(true);
                     }
+                    sync_live_timers();
                     invalidate();
                 } else if (sh_.gfx.adapter_stale(hwnd_)) {
                     target_.release();
@@ -4862,9 +4883,23 @@ private:
                     full_dirty_ = true;
                 }
                 return 0;
+            case WM_THEMECHANGED:
+                if (sh_.refresh_system_prefs() && visible()) {
+                    invalidate();
+                }
+                return 0;
             case WM_SETTINGCHANGE:
-                if (!lp || _wcsicmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
+                if (usylibpp::ui::is_workarea_change(wp) && visible()) {
+                    ensure_window_on_screen(hwnd_);
+                }
+                if (usylibpp::ui::is_caret_blink_change(wp)) {
+                    sync_caret_timer();
+                }
+                if (usylibpp::ui::is_immersive_color_change(lp)) {
                     sh_.on_windows_theme_changed();
+                }
+                if (sh_.refresh_system_prefs() && visible()) {
+                    invalidate();
                 }
                 return 0;
             case WM_DWMCOLORIZATIONCOLORCHANGED:

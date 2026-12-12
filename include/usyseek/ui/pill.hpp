@@ -72,6 +72,7 @@ public:
         cursor_hand_ = LoadCursorW(nullptr, IDC_HAND);
         cursor_ibeam_ = LoadCursorW(nullptr, IDC_IBEAM);
         cursor_move_ = LoadCursorW(nullptr, IDC_SIZEALL);
+        session_power_guard_.attach(hwnd_);
         return true;
     }
 
@@ -79,10 +80,32 @@ public:
     [[nodiscard]] bool visible() const noexcept { return IsWindowVisible(hwnd_) != FALSE; }
     WindowTarget& target() noexcept { return target_; }
 
+    void on_display_suspend_changed(bool suspended) {
+        if (!hwnd_) return;
+        if (suspended) {
+            KillTimer(hwnd_, TIMER_GLASS);
+            glass_.invalidate_backdrop();
+            return;
+        }
+        if (visible() && !fading_out_) {
+            if (glass_active() && !sh_.test_mode) {
+                SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+            }
+            if (sh_.gfx.adapter_stale(hwnd_)) {
+                recover();
+            } else {
+                (void)target_.sync_hdr(true);
+                invalidate();
+            }
+        }
+    }
+
     void apply_theme() {
         target_.set_liquid_glass(glass_active());
         if (glass_active()) {
-            if (visible() && !fading_out_ && !sh_.test_mode) SetTimer(hwnd_, TIMER_GLASS, 16, nullptr);
+            if (visible() && !fading_out_ && !sh_.test_mode && !sh_.display_suspended) {
+                SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+            }
         } else {
             KillTimer(hwnd_, TIMER_GLASS);
             glass_.release();
@@ -141,7 +164,9 @@ public:
             run_search(0);
         }
         SetTimer(hwnd_, TIMER_STATUS, 1000, nullptr);
-        if (glass_active() && !sh_.test_mode) SetTimer(hwnd_, TIMER_GLASS, 16, nullptr);
+        if (glass_active() && !sh_.test_mode && !sh_.display_suspended) {
+            SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+        }
         if (sh_.visibility_changed) sh_.visibility_changed();
         full_dirty_ = true;
         pending_dirty_.clear();
@@ -1544,7 +1569,8 @@ private:
 
     bool step_anim() {
         const auto now = std::chrono::steady_clock::now();
-        const float dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
+        const float raw_dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
+        const float dt = sh_.sys_prefs.animations_enabled ? raw_dt : 10.0f;
         last_anim_ = now;
         bool moving = false;
         const DirectManipulationDelta dm = direct_manip_.update();
@@ -3748,7 +3774,7 @@ private:
         }
         if (active) {
             if (!video_timer_active_) {
-                SetTimer(hwnd_, TIMER_VIDEO, 16, nullptr);
+                SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
                 video_timer_active_ = true;
             }
         } else if (video_timer_active_) {
@@ -5667,6 +5693,12 @@ private:
                 if (!fullscreen_) (void)ensure_on_screen();
                 save_rect();
                 if (sh_.gfx.adapter_stale(hwnd_)) recover();
+                if (glass_active() && visible() && !fading_out_ && !sh_.test_mode && !sh_.display_suspended) {
+                    SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+                }
+                if (video_timer_active_) {
+                    SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+                }
                 if (glass_active()) (void)sh_.poll_indexer();
                 full_dirty_ = true;
                 render();
@@ -5682,6 +5714,12 @@ private:
                     } else {
                         (void)target_.sync_hdr(true);
                     }
+                    if (glass_active() && !fading_out_ && !sh_.test_mode && !sh_.display_suspended) {
+                        SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+                    }
+                    if (video_timer_active_) {
+                        SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+                    }
                     invalidate();
                 } else if (sh_.gfx.adapter_stale(hwnd_)) {
                     shadow_bmp_.reset();
@@ -5692,9 +5730,39 @@ private:
                     full_dirty_ = true;
                 }
                 return 0;
+            case WM_POWERBROADCAST: {
+                const auto disp = usylibpp::ui::parse_display_state_powerbroadcast(wp, lp);
+                if (wp == PBT_APMSUSPEND || (disp.has_value() && !*disp)) {
+                    sh_.set_display_suspended(true);
+                } else if (wp == PBT_APMRESUMEAUTOMATIC || (disp.has_value() && *disp)) {
+                    sh_.set_display_suspended(false);
+                }
+                return TRUE;
+            }
+            case WM_WTSSESSION_CHANGE:
+                if (usylibpp::ui::is_session_lock_or_disconnect(wp)) {
+                    sh_.set_display_suspended(true);
+                } else if (usylibpp::ui::is_session_unlock_or_connect(wp)) {
+                    sh_.set_display_suspended(false);
+                }
+                return 0;
+            case WM_THEMECHANGED:
+                if (sh_.refresh_system_prefs() && sh_.redraw_all) {
+                    sh_.redraw_all();
+                }
+                return 0;
             case WM_SETTINGCHANGE:
-                if (!lp || _wcsicmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
+                if (usylibpp::ui::is_workarea_change(wp) && visible() && !fullscreen_) {
+                    (void)ensure_on_screen();
+                }
+                if (usylibpp::ui::is_caret_blink_change(wp)) {
+                    sync_caret_timer();
+                }
+                if (usylibpp::ui::is_immersive_color_change(lp)) {
                     sh_.on_windows_theme_changed();
+                }
+                if (sh_.refresh_system_prefs() && sh_.redraw_all) {
+                    sh_.redraw_all();
                 }
                 return 0;
             case WM_DWMCOLORIZATIONCOLORCHANGED:
@@ -5942,6 +6010,7 @@ private:
                 if (should_allow_close(false, dragging_out_)) hide();
                 return 0;
             case WM_DESTROY:
+                session_power_guard_.detach();
                 direct_manip_.shutdown();
                 gif_.set_notify(nullptr, 0);
                 video_.set_notify(nullptr, 0);
@@ -5965,6 +6034,7 @@ private:
 
     Shared& sh_;
     HWND hwnd_ = nullptr;
+    usylibpp::ui::SessionPowerGuard session_power_guard_;
     WindowTarget target_;
     LiquidGlassWindow glass_;
     std::vector<Hit> hits_;

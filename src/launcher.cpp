@@ -8,6 +8,7 @@
 #include <usyseek/status.hpp>
 #include <usyseek/db.hpp>
 
+#include <dbt.h>
 #include <shellapi.h>
 #include <wil/resource.h>
 
@@ -193,6 +194,19 @@ private:
             case WM_DISPLAYCHANGE:
                 refresh_tray_icon();
                 return 0;
+            case WM_DEVICECHANGE:
+                if ((wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE) && lp != 0) {
+                    const auto* hdr = reinterpret_cast<const DEV_BROADCAST_HDR*>(lp);
+                    if (hdr->dbch_devicetype == DBT_DEVTYP_VOLUME) {
+                        check_stale_index();
+                    }
+                }
+                return TRUE;
+            case WM_POWERBROADCAST:
+                if (wp == PBT_APMRESUMEAUTOMATIC) {
+                    check_stale_index();
+                }
+                return TRUE;
             case WM_DESTROY:
                 PostQuitMessage(0);
                 return 0;
