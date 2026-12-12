@@ -4565,7 +4565,11 @@ private:
         }
         SetCapture(hwnd_);
         preview_seek_to_x(x, true);
-        invalidate_preview_media();
+        if (items_[preview_].pt.p.k == 1) {
+            invalidate_preview_controls();
+        } else {
+            invalidate_preview_media();
+        }
     }
 
     void end_seek_drag() {
@@ -4971,7 +4975,11 @@ private:
                 release_capture_if_owned();
             } else {
                 if (preview_seek_to_x(p.x)) {
-                    invalidate_preview_media();
+                    if (preview_valid() && items_[preview_].pt.p.k == 1) {
+                        invalidate_preview_controls();
+                    } else {
+                        invalidate_preview_media();
+                    }
                 }
                 return;
             }
