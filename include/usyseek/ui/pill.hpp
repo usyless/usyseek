@@ -78,6 +78,23 @@ public:
 
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }
     [[nodiscard]] bool visible() const noexcept { return IsWindowVisible(hwnd_) != FALSE; }
+    [[nodiscard]] bool wants_vsync_frame() const noexcept {
+        return visible() && !fading_out_ && !sh_.display_suspended && !sh_.test_mode && anim_active_;
+    }
+
+    void present_vsync_frame(bool use_vsync) {
+        usylibpp::ui::present_vsync_window(
+            hwnd_,
+            use_vsync,
+            [this] noexcept { return wants_vsync_frame(); },
+            [this](bool vsync) { return render(false, !vsync); });
+    }
+
+    void set_modal_sizemove(bool active) noexcept {
+        modal_sizemove_ = active;
+        sync_preview_timers();
+    }
+
     WindowTarget& target() noexcept { return target_; }
 
     void on_display_suspend_changed(bool suspended) {
@@ -91,6 +108,7 @@ public:
             if (glass_active() && !sh_.test_mode) {
                 SetTimer(hwnd_, TIMER_GLASS, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
             }
+            sync_preview_timers();
             if (sh_.gfx.adapter_stale(hwnd_)) {
                 recover();
             } else {
@@ -187,7 +205,7 @@ public:
         fading_out_ = false;
         window_active_ = false;
         tracking_ = false;
-        in_sizemove_ = false;
+        if (std::exchange(in_sizemove_, false)) modal_sizemove_ = false;
         resize_pending_ = false;
         drag_pending_ = false;
         deferred_select_.reset();
@@ -244,7 +262,7 @@ public:
         gif_scrub_resume_ = false;
         drag_pending_ = false;
         deferred_select_.reset();
-        in_sizemove_ = false;
+        if (std::exchange(in_sizemove_, false)) modal_sizemove_ = false;
         resize_pending_ = false;
         debounce_pending_ = false;
         glass_.set_sizemove(false, sh_.desktop_dupl, sh_.gfx);
@@ -364,8 +382,12 @@ public:
         if (preview_valid()) {
             const Item& it = items_[preview_];
             if (it.pt.p.k == 1) {
-                if (video_.active() && !video_.failed() && video_.needs_timer()) {
-                    on_video_timer();
+                if (video_.active() && !video_.failed()) {
+                    if (video_.is_playing()) {
+                        dirty_ = true;
+                    } else if (video_.needs_timer()) {
+                        on_video_timer();
+                    }
                 }
             } else if (step_gif_playback()) {
                 invalidate_preview_media();
@@ -376,20 +398,20 @@ public:
             dirty_ = true;
         }
         if (dirty_ || anim_active_) {
-            render(true);
+            (void)render(true);
             if (visible() && !anim_active_ && !dirty_) ValidateRect(hwnd_, nullptr);
         }
     }
 
     /// Draws a frame right now. Prefer `invalidate()`: presenting waits for the display's refresh.
-    void render(bool from_drag_pump = false) {
-        if (rendering_ || (!visible() && !sh_.test_mode)) return;
-        if (!ensure_target()) return;
+    bool render(bool from_drag_pump = false, bool force_immediate = false) {
+        if (rendering_ || (!visible() && !sh_.test_mode)) return false;
+        if (!ensure_target()) return false;
         if (deferred_thumbs_ || sh_.thumbs.has_done() || sh_.previews.has_done()) {
             on_thumbs(false);
             full_dirty_ = true;
         }
-        if (!prepare_preview_media()) return;
+        if (!prepare_preview_media()) return false;
         rendering_ = true;
         const auto clear_rendering = wil::scope_exit([&] { rendering_ = false; });
         dirty_ = false;
@@ -451,10 +473,13 @@ public:
         }
 
         const bool request_full = std::exchange(full_dirty_, false);
+        const bool will_present = request_full || !dirty_dips_scratch_.empty();
+        const auto mode = force_immediate ? WindowTarget::PresentMode::Immediate : target_.present_mode_for(in_sizemove_, from_drag_pump);
+        const bool video_playing = preview_valid() && items_[preview_].pt.p.k == 1 && video_.active() && !video_.failed() && video_.is_playing();
         partial_hits_.clear();
         bool drew_full = false;
         bool did_pace = false;
-        const bool ok = target_.render_frame(request_full, dirty_dips_scratch_, target_.present_mode_for(in_sizemove_, from_drag_pump),
+        const bool ok = target_.render_frame(request_full, dirty_dips_scratch_, mode,
                                              [&](std::optional<D2D1_RECT_F> clip, bool full_frame) {
             if (full_frame) {
                 drew_full = true;
@@ -471,8 +496,9 @@ public:
         if (!drew_full && !partial_hits_.empty()) sync_card_overlay_hits(hits_, partial_hits_);
         last_tooltip_dirty_ = curr_tip_dirty;
         rendering_ = false;
-        anim_active_ = visible() && (anim || searching_ || loading_more_);
+        anim_active_ = visible() && !fading_out_ && (anim || searching_ || loading_more_ || (video_playing && !modal_sizemove_));
         if (did_pace && !from_drag_pump && sh_.on_drag_paced) sh_.on_drag_paced(hwnd_);
+        return ok && will_present;
     }
 
     /// Test hook: puts the pill into a given state without going through input.
@@ -1564,7 +1590,7 @@ private:
         if (!visible()) return;
         if (!anim_active_) last_anim_ = std::chrono::steady_clock::now();
         anim_active_ = true;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        usylibpp::ui::wake_vsync_loop(hwnd_);
     }
 
     bool step_anim() {
@@ -3730,7 +3756,7 @@ private:
                     const auto px_h = static_cast<uint32_t>(std::max(1.0f, std::round(height(dest) * target_.scale())));
                     resized = video_.set_output_size(px_w, px_h);
                 }
-                if (resized || video_.is_seeking() || (in_sizemove_ && video_.needs_timer())) {
+                if (resized || video_.is_seeking() || video_.is_playing() || (in_sizemove_ && video_.needs_timer())) {
                     const bool had_frame = video_.has_frame();
                     const MediaTickStatus st = video_.tick(sh_.gfx.d3d(), sh_.gfx.epoch(), target_.dc());
                     if (st == MediaTickStatus::DeviceLost) {
@@ -3741,7 +3767,7 @@ private:
                         last_scrubber_redraw_ = std::chrono::steady_clock::now();
                         if (!had_frame || !queue_preview_media_dirty()) full_dirty_ = true;
                         sync_preview_timers();
-                    } else if (in_sizemove_ && video_.is_playing()) {
+                    } else if (video_.is_playing()) {
                         const auto now = std::chrono::steady_clock::now();
                         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_scrubber_redraw_).count() >= 200) {
                             last_scrubber_redraw_ = now;
@@ -3793,7 +3819,12 @@ private:
         const Item& it = items_[preview_];
         if (it.pt.p.k == 1) {
             KillTimer(hwnd_, TIMER_GIF);
-            set_video_timer(video_.active() && !video_.failed() && video_.needs_timer());
+            if (video_.active() && !video_.failed() && video_.is_playing() && !modal_sizemove_ && !sh_.display_suspended && !sh_.test_mode) {
+                set_video_timer(false);
+                start_anim();
+            } else {
+                set_video_timer(video_.active() && !video_.failed() && video_.needs_timer());
+            }
         } else {
             set_video_timer(false);
             if (gif_.has_animation() && gif_.playing()) {
@@ -3910,6 +3941,15 @@ private:
     void on_video_timer() {
         if (!visible() || fading_out_ || !preview_valid() || items_[preview_].pt.p.k != 1 || !video_.active() || !video_.needs_timer()) {
             set_video_timer(false);
+            return;
+        }
+        if (video_.is_playing()) {
+            if (modal_sizemove_) {
+                (void)render(false, true);
+                if (hwnd_) ValidateRect(hwnd_, nullptr);
+                return;
+            }
+            sync_preview_timers();
             return;
         }
         const bool had_frame = video_.has_frame();
@@ -5598,18 +5638,10 @@ private:
             case WM_PAINT: {
                 PAINTSTRUCT ps;
                 BeginPaint(hwnd_, &ps);
-                if (visible() || sh_.test_mode) render();
+                if (visible() || sh_.test_mode) (void)render();
                 EndPaint(hwnd_, &ps);
                 if (visible() && !sh_.test_mode && (fading_out_ || std::abs(target_fade_ - fade_) >= 0.005f)) {
                     on_fade_timer();
-                }
-                if (visible() && anim_active_) {
-                    // Drain any due timers while QS_PAINT is clear so VSync frames don't starve fade/tooltip timers.
-                    MSG m;
-                    while (PeekMessageW(&m, nullptr, WM_TIMER, WM_TIMER, PM_REMOVE)) {
-                        DispatchMessageW(&m);
-                    }
-                    if (visible() && anim_active_) InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return 0;
             }
@@ -5684,11 +5716,13 @@ private:
             case WM_ENTERSIZEMOVE:
                 in_sizemove_ = true;
                 resize_pending_ = false;
+                set_modal_sizemove(true);
                 if (glass_active()) glass_.set_sizemove(true, sh_.desktop_dupl, sh_.gfx);
                 return 0;
             case WM_EXITSIZEMOVE:
                 in_sizemove_ = false;
                 resize_pending_ = false;
+                set_modal_sizemove(false);
                 glass_.set_sizemove(false, sh_.desktop_dupl, sh_.gfx); // unconditional: always balance the freeze
                 if (!fullscreen_) (void)ensure_on_screen();
                 save_rect();
@@ -6104,6 +6138,7 @@ private:
     RECT restore_rect_{};
     UINT restore_dpi_ = 96;
     bool in_sizemove_ = false;
+    bool modal_sizemove_ = false;
     bool resize_pending_ = false;
 
     bool menu_open_ = false;

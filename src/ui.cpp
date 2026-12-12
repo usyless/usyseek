@@ -354,6 +354,9 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         if (source != settings_win.hwnd()) settings_win.pump_during_other_drag();
         if (source != theme_editor_win.hwnd()) theme_editor_win.pump_during_other_drag();
     };
+    sh.on_modal_sizemove = [&](bool active) {
+        pill.set_modal_sizemove(active);
+    };
     sh.theme_changed = [&] {
         pill.apply_theme();
         settings_win.apply_theme();
@@ -501,12 +504,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
             pill.show();
         }
 
-        MSG msg;
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        code = static_cast<int>(msg.wParam);
+        code = usylibpp::ui::run_vsync_message_loop(theme_editor_win, settings_win, pill);
     }
 
     sh.call_hwnd.store(nullptr, std::memory_order_release);

@@ -14,6 +14,7 @@
 
 #include <usylibpp/ui/drag_drop.hpp>
 #include <usylibpp/ui/system_events.hpp>
+#include <usylibpp/ui/vsync_loop.hpp>
 
 #include <atomic>
 #include <dwmapi.h>
@@ -105,6 +106,7 @@ struct Shared {
     std::function<void()> db_changed;
     std::function<void()> redraw_all;
     std::function<void(HWND)> on_drag_paced;
+    std::function<void(bool)> on_modal_sizemove;
     std::function<void(bool)> display_suspend_changed;
 
     bool refresh_system_prefs() {

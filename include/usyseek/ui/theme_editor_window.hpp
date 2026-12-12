@@ -130,7 +130,7 @@ public:
         active_slider_ = -1;
         dragging_scroll_ = false;
         selecting_text_ = false;
-        in_sizemove_ = false;
+        if (std::exchange(in_sizemove_, false) && sh_.on_modal_sizemove) sh_.on_modal_sizemove(false);
         resize_pending_ = false;
         tracking_ = false;
         release_capture_if_owned();
@@ -174,6 +174,18 @@ public:
         }
     }
 
+    [[nodiscard]] bool wants_vsync_frame() const noexcept {
+        return live_visible() && !sh_.display_suspended && !sh_.test_mode && anim_active_;
+    }
+
+    void present_vsync_frame(bool use_vsync) {
+        usylibpp::ui::present_vsync_window(
+            hwnd_,
+            use_vsync,
+            [this] noexcept { return wants_vsync_frame(); },
+            [this](bool vsync) { return render(false, false, !vsync); });
+    }
+
     /// Asks for a repaint; calls made before the next WM_PAINT collapse into one frame, and input is handled first.
     void invalidate() noexcept {
         dirty_ = true;
@@ -194,9 +206,9 @@ public:
         }
     }
 
-    void render(bool from_drag_pump = false, bool allow_hidden = false) {
-        if (!hwnd_ || rendering_ || (!allow_hidden && !live_visible() && !sh_.test_mode)) return;
-        if (!ensure_target()) return;
+    bool render(bool from_drag_pump = false, bool allow_hidden = false, bool force_immediate = false) {
+        if (!hwnd_ || rendering_ || (!allow_hidden && !live_visible() && !sh_.test_mode)) return false;
+        if (!ensure_target()) return false;
         rendering_ = true;
         const auto clear_rendering = wil::scope_exit([&] { rendering_ = false; });
         dirty_ = false;
@@ -248,8 +260,10 @@ public:
         }
 
         const bool request_full = std::exchange(full_dirty_, false);
+        const bool will_present = request_full || !dirty_dips_scratch_.empty();
+        const auto mode = force_immediate ? WindowTarget::PresentMode::Immediate : target_.present_mode_for(in_sizemove_, from_drag_pump);
         bool did_pace = false;
-        const bool ok = target_.render_frame(request_full, dirty_dips_scratch_, target_.present_mode_for(in_sizemove_, from_drag_pump),
+        const bool ok = target_.render_frame(request_full, dirty_dips_scratch_, mode,
                                              [&](std::optional<D2D1_RECT_F> clip, bool full_frame) {
             if (full_frame) {
                 hits_.clear();
@@ -266,6 +280,7 @@ public:
         rendering_ = false;
         anim_active_ = live_visible() && anim;
         if (did_pace && !from_drag_pump && sh_.on_drag_paced) sh_.on_drag_paced(hwnd_);
+        return ok && will_present;
     }
 
 private:
@@ -1806,7 +1821,7 @@ private:
         if (!live_visible()) return;
         if (!anim_active_) last_anim_ = std::chrono::steady_clock::now();
         anim_active_ = true;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        usylibpp::ui::wake_vsync_loop(hwnd_);
     }
 
     void flush() {
@@ -2126,15 +2141,8 @@ private:
             case WM_PAINT: {
                 PAINTSTRUCT ps;
                 BeginPaint(hwnd_, &ps);
-                if (live_visible() || sh_.test_mode) render();
+                if (live_visible() || sh_.test_mode) (void)render();
                 EndPaint(hwnd_, &ps);
-                if (live_visible() && anim_active_) {
-                    MSG m;
-                    while (PeekMessageW(&m, nullptr, WM_TIMER, WM_TIMER, PM_REMOVE)) {
-                        DispatchMessageW(&m);
-                    }
-                    if (live_visible() && anim_active_) InvalidateRect(hwnd_, nullptr, FALSE);
-                }
                 return 0;
             }
             case WM_WINDOWPOSCHANGING: {
@@ -2203,11 +2211,13 @@ private:
             case WM_ENTERSIZEMOVE:
                 in_sizemove_ = true;
                 resize_pending_ = false;
+                if (sh_.on_modal_sizemove) sh_.on_modal_sizemove(true);
                 if (glass_active()) glass_.set_sizemove(true, sh_.desktop_dupl, sh_.gfx);
                 return 0;
             case WM_EXITSIZEMOVE:
                 in_sizemove_ = false;
                 resize_pending_ = false;
+                if (sh_.on_modal_sizemove) sh_.on_modal_sizemove(false);
                 glass_.set_sizemove(false, sh_.desktop_dupl, sh_.gfx);
                 ensure_window_on_screen(hwnd_);
                 if (sh_.gfx.adapter_stale(hwnd_)) recover();
