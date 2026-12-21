@@ -574,6 +574,7 @@ private:
         const bool allow_shared_tok = name != L"Mistral-Multimodal-Embed-1B";
         now.tokenizer = fs::exists(dir / ulp::str::concat_strings(name, L"-tokenizer.json"), ec) ||
                         (allow_shared_tok && fs::exists(dir / L"tokenizer.json", ec));
+        now.ort = fs::exists(dir / ulp::str::concat_strings(name, L"-text.ort"), ec);
         now.onnx = fs::exists(dir / ulp::str::concat_strings(name, L"-text.onnx"), ec);
         const bool changed = now != model_files_;
         model_files_ = now;
@@ -2261,12 +2262,14 @@ private:
             }
             badge(files, weights_lbl, mf.weights ? cv.theme().mint : cv.theme().error);
             badge(files, mf.tokenizer ? L"Tokenizer" : L"Tokenizer missing", mf.tokenizer ? cv.theme().mint : cv.theme().error);
-            badge(files, mf.onnx ? L"Text ONNX" : L"Text ONNX not exported yet", mf.onnx ? cv.theme().mint : cv.theme().amber);
+            badge(files,
+                  mf.ort ? L"Text ORT" : (mf.onnx ? L"Text ONNX (will optimize)" : L"Text model not exported yet"),
+                  mf.ort ? cv.theme().mint : cv.theme().amber);
             const auto enc_state = sh_.engine.encoder().state();
             if (enc_state == TextEncoder::State::Ready) {
                 badge(files, L"Search model loaded", cv.theme().mint);
             } else if (enc_state == TextEncoder::State::Exporting) {
-                badge(files, L"Exporting text ONNX…", cv.theme().primary);
+                badge(files, L"Optimizing text model…", cv.theme().primary);
             } else if (enc_state == TextEncoder::State::Loading) {
                 badge(files, L"Loading search model…", cv.theme().primary);
             }
@@ -2579,7 +2582,11 @@ private:
                 };
                 if (m.weights) add_part(L"Weights");
                 if (m.tokenizer) add_part(L"Tokenizer");
-                if (m.onnx) add_part(L"Text ONNX");
+                if (m.ort) {
+                    add_part(L"Text ORT");
+                } else if (m.onnx) {
+                    add_part(L"Text ONNX");
+                }
                 if (m.partial) add_part(L"Partial download");
                 if (!m.weights) add_part(L"Missing weights");
                 add_part(format_size(m.bytes));
@@ -5333,7 +5340,7 @@ private:
     bool in_modal_ = false;
 
     struct ModelFiles {
-        bool weights = false, tokenizer = false, onnx = false;
+        bool weights = false, tokenizer = false, ort = false, onnx = false;
         uint64_t weights_bytes = 0;
         bool operator==(const ModelFiles&) const = default;
     };

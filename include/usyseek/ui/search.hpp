@@ -1,9 +1,8 @@
 #pragma once
 
 #include <usyseek/db.hpp>
+#include <usyseek/ort_optimize.hpp>
 #include <usyseek/ui/query.hpp>
-
-#include <onnxruntime_cxx_api.h>
 
 #include <array>
 #include <atomic>
@@ -286,13 +285,15 @@ private:
     };
 
     struct ModelPaths {
-        fs::path weights, config, onnx, onnx_data, text_meta, tokenizer, shared_tokenizer;
+        fs::path weights, config, ort, ort_data, onnx, onnx_data, text_meta, tokenizer, shared_tokenizer;
     };
     static ModelPaths model_paths(const fs::path& dir, const std::string& name) {
         const std::wstring w = to_wide(name);
         return {
             .weights = dir / ulp::str::concat_strings(w, L".safetensors"),
             .config = dir / ulp::str::concat_strings(w, L"-config.json"),
+            .ort = dir / ulp::str::concat_strings(w, L"-text.ort"),
+            .ort_data = dir / ulp::str::concat_strings(w, L"-text.ort.data"),
             .onnx = dir / ulp::str::concat_strings(w, L"-text.onnx"),
             .onnx_data = dir / ulp::str::concat_strings(w, L"-text.onnx.data"),
             .text_meta = dir / ulp::str::concat_strings(w, L"-text.json"),
@@ -302,12 +303,12 @@ private:
     }
 
     /// Size and modification time of every file a load depends on (0 = missing).
-    using FileSignature = std::array<uint64_t, 14>;
+    using FileSignature = std::array<uint64_t, 18>;
     static FileSignature file_signature(const fs::path& dir, const std::string& name) {
         const ModelPaths p = model_paths(dir, name);
         FileSignature sig{};
         size_t i = 0;
-        for (const fs::path* f : {&p.weights, &p.config, &p.onnx, &p.onnx_data, &p.text_meta, &p.tokenizer, &p.shared_tokenizer}) {
+        for (const fs::path* f : {&p.weights, &p.config, &p.ort, &p.ort_data, &p.onnx, &p.onnx_data, &p.text_meta, &p.tokenizer, &p.shared_tokenizer}) {
             WIN32_FILE_ATTRIBUTE_DATA d{};
             if (GetFileAttributesExW(f->c_str(), GetFileExInfoStandard, &d)) {
                 sig[i] = (static_cast<uint64_t>(d.nFileSizeHigh) << 32u) | d.nFileSizeLow;
@@ -382,6 +383,47 @@ private:
         SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
     }
 
+    void run_export_text(const fs::path& ort_path) {
+        state_.store(State::Exporting, std::memory_order_release);
+        notify();
+
+        const fs::path idx_exe = exe_dir() / L"usyseek-indexer.exe";
+        std::wstring cmd = ulp::str::concat_strings(L"\"", idx_exe.wstring(), L"\" --export-text");
+        STARTUPINFOW si{.cb = sizeof(si)};
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        const wil::unique_handle job = make_kill_on_close_job();
+        wil::unique_process_information pi;
+        bool timed_out = false;
+        if (CreateProcessW(idx_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, exe_dir().c_str(), &si, &pi)) {
+            if (job) AssignProcessToJobObject(job.get(), pi.hProcess);
+            if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+                TerminateProcess(pi.hProcess, 1);
+            } else {
+                std::array<HANDLE, 2> waits{pi.hProcess, stop_evt_.get()};
+                const DWORD n = stop_evt_ ? 2u : 1u;
+                const DWORD wr = WaitForMultipleObjects(n, waits.data(), FALSE, 300'000);
+                if (wr != WAIT_OBJECT_0) {
+                    timed_out = wr == WAIT_TIMEOUT;
+                    TerminateProcess(pi.hProcess, 1);
+                    WaitForSingleObject(pi.hProcess, 2000);
+                }
+            }
+        }
+        if (stopping_.load(std::memory_order_acquire)) {
+            throw std::runtime_error("Model loading cancelled");
+        }
+        state_.store(State::Loading, std::memory_order_release);
+        notify();
+        std::error_code ec;
+        if (timed_out && !fs::exists(ort_path, ec)) {
+            throw std::runtime_error("Text model export timed out - check the Python environment in Settings");
+        }
+        if (!fs::exists(ort_path, ec)) {
+            throw std::runtime_error("Text model export failed - check the Python environment in Settings");
+        }
+    }
+
     std::shared_ptr<const Model> load_model(const fs::path& model_dir, const std::string& model_name) {
         const ModelPaths paths = model_paths(model_dir, model_name);
         std::error_code ec;
@@ -389,78 +431,52 @@ private:
         const fs::path& tok = (!fs::exists(paths.tokenizer, ec) && allow_shared_tok && fs::exists(paths.shared_tokenizer, ec))
                                   ? paths.shared_tokenizer
                                   : paths.tokenizer;
-        if (!fs::exists(paths.onnx, ec)) {
-            if (!fs::exists(paths.weights, ec)) {
+        bool exported_this_load = false;
+        if (!fs::exists(paths.ort, ec)) {
+            if (!fs::exists(paths.onnx, ec) && !fs::exists(paths.weights, ec)) {
                 throw std::runtime_error(concat_utf8("Model weights missing (", paths.weights.filename(), ") - download the model in Settings"));
             }
-            state_.store(State::Exporting, std::memory_order_release);
-            notify();
-
-            const fs::path idx_exe = exe_dir() / L"usyseek-indexer.exe";
-            std::wstring cmd = ulp::str::concat_strings(L"\"", idx_exe.wstring(), L"\" --export-text");
-            STARTUPINFOW si{.cb = sizeof(si)};
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            const wil::unique_handle job = make_kill_on_close_job();
-            wil::unique_process_information pi;
-            bool timed_out = false;
-            if (CreateProcessW(idx_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, exe_dir().c_str(), &si, &pi)) {
-                if (job) AssignProcessToJobObject(job.get(), pi.hProcess);
-                if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
-                    TerminateProcess(pi.hProcess, 1);
-                } else {
-                    std::array<HANDLE, 2> waits{pi.hProcess, stop_evt_.get()};
-                    const DWORD n = stop_evt_ ? 2u : 1u;
-                    const DWORD wr = WaitForMultipleObjects(n, waits.data(), FALSE, 300'000);
-                    if (wr != WAIT_OBJECT_0) {
-                        timed_out = wr == WAIT_TIMEOUT;
-                        TerminateProcess(pi.hProcess, 1);
-                        WaitForSingleObject(pi.hProcess, 2000);
-                    }
-                }
-            }
-            if (stopping_.load(std::memory_order_acquire)) {
-                throw std::runtime_error("Model loading cancelled");
-            }
-            state_.store(State::Loading, std::memory_order_release);
-            notify();
-            if (timed_out && !fs::exists(paths.onnx, ec)) {
-                throw std::runtime_error("Text ONNX export timed out - check the Python environment in Settings");
-            }
-            if (!fs::exists(paths.onnx, ec)) {
-                throw std::runtime_error("Text ONNX export failed - check the Python environment in Settings");
-            }
+            run_export_text(paths.ort);
+            exported_this_load = true;
         }
         if (!fs::exists(tok, ec)) {
             throw std::runtime_error(concat_utf8("Tokenizer missing (", tok.filename(), ") - download the model in Settings"));
         }
 
         if (!env_) env_ = std::make_shared<Ort::Env>(ORT_LOGGING_LEVEL_ERROR, "usyseek");
-        Ort::SessionOptions so;
-        so.SetIntraOpNumThreads(static_cast<int>(std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u)));
-        so.SetInterOpNumThreads(1);
-        so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        so.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        so.DisableCpuMemArena();
+        const auto open_session = [&] {
+            const Ort::SessionOptions so = make_text_session_options();
+            return std::make_unique<Ort::Session>(*env_, paths.ort.c_str(), so);
+        };
 
         auto model = std::make_shared<Model>();
         model->env = env_;
-        model->session = std::make_unique<Ort::Session>(*env_, paths.onnx.c_str(), so);
+        try {
+            model->session = open_session();
+        } catch (const Ort::Exception&) {
+            // An existing .ort file can become incompatible after an ORT upgrade or moving
+            // models to a CPU with different ISA extensions; rebuild once from weights if present.
+            if (exported_this_load || !fs::exists(paths.weights, ec)) throw;
+            fs::remove(paths.ort, ec);
+            fs::remove(paths.ort_data, ec);
+            run_export_text(paths.ort);
+            model->session = open_session();
+        }
         if (model->session->GetInputCount() < 1 || model->session->GetOutputCount() < 1) {
-            throw std::runtime_error("Text ONNX model must have at least one input and one output");
+            throw std::runtime_error("Text model must have at least one input and one output");
         }
 
         const Ort::TypeInfo in_type = model->session->GetInputTypeInfo(0);
         if (in_type.GetONNXType() != ONNX_TYPE_TENSOR) {
-            throw std::runtime_error("Text ONNX model input 0 is not a tensor");
+            throw std::runtime_error("Text model input 0 is not a tensor");
         }
         const auto in_info = in_type.GetTensorTypeAndShapeInfo();
         if (static_cast<const OrtTensorTypeAndShapeInfo*>(in_info) == nullptr) {
-            throw std::runtime_error("Text ONNX model input 0 has no tensor info");
+            throw std::runtime_error("Text model input 0 has no tensor info");
         }
         const ONNXTensorElementDataType in_elem = in_info.GetElementType();
         if (in_elem != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 && in_elem != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
-            throw std::runtime_error("Text ONNX model input 0 must have int64 or int32 element type");
+            throw std::runtime_error("Text model input 0 must have int64 or int32 element type");
         }
         model->in_elem_type = in_elem;
 

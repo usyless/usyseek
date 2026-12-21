@@ -235,11 +235,16 @@ add_executable(usyseek-indexer
 )
 set_target_properties(usyseek-indexer PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_compile_definitions(usyseek-indexer PRIVATE USYSEEK_TARGET_INDEXER)
+target_include_directories(usyseek-indexer SYSTEM PRIVATE "${ORT_ROOT}/include")
 target_link_libraries(usyseek-indexer PRIVATE
     usyseek_common
     usyseek_rust
+    "${ORT_ROOT}/lib/onnxruntime.lib"
     windowscodecs mfplat mfreadwrite mfuuid propsys
     shell32 shlwapi ole32 oleaut32 user32
+)
+add_custom_command(TARGET usyseek-indexer POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${ORT_ROOT}/lib/onnxruntime.dll" "$<TARGET_FILE_DIR:usyseek-indexer>/onnxruntime.dll"
 )
 
 ##### Runtime layout next to the executables

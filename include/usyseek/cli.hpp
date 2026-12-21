@@ -326,7 +326,7 @@ struct IndexerCliOptions {
          L"Usage: usyseek-indexer [options]\n\n"
          L"Options:\n"
          L"  --no-everything                Walk included folders directly instead of querying Everything\n"
-         L"  --export-text                  Export the ONNX text encoder model and exit\n"
+         L"  --export-text                  Export and optimize the ORT text encoder model and exit\n"
          L"  -h, --help, /?                 Show this help message and exit\n"
          L"  -v, --version                  Show version information and exit\n";
     return s;

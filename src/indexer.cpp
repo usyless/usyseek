@@ -2,6 +2,7 @@
 // Lives only for the duration of an index run; the launcher kills it outright on stop.
 
 #include <usyseek/cli.hpp>
+#include <usyseek/ort_optimize.hpp>
 #include <usyseek/settings.hpp>
 #include <usyseek/notifications.hpp>
 #include <usyseek/status.hpp>
@@ -1500,30 +1501,45 @@ std::wstring py_error_text(const std::exception& e) {
 }
 
 int export_text_only(const Settings& settings) {
-    const VenvInfo venv = read_venv(to_wide(settings.venv_dir));
+    const fs::path model_dir = to_wide(settings.model_dir);
+    const fs::path ort_path = model_dir / concat_wide(settings.model_name, L"-text.ort");
     std::error_code ec;
-    if (!venv.exists || !fs::exists(venv.python_exe, ec)) return 1;
+    if (fs::exists(ort_path, ec)) return 0;
 
-    const fs::path script = settings.vision_script.empty() ? exe_dir() / L"python" / L"usyseek_vision.py" : fs::path{to_wide(settings.vision_script)};
-    if (!fs::exists(script, ec)) return 1;
+    const fs::path onnx_path = model_dir / concat_wide(settings.model_name, L"-text.onnx");
+    if (!fs::exists(onnx_path, ec)) {
+        const VenvInfo venv = read_venv(to_wide(settings.venv_dir));
+        if (!venv.exists || !fs::exists(venv.python_exe, ec)) return 1;
 
-    std::wstring cmd = concat_wide(
-        L"\"", venv.python_exe, L"\" -u \"", script,
-        L"\" --export-text \"", settings.model_dir, L"\" \"", settings.model_name, L"\"");
-    const wil::unique_handle job = make_kill_on_close_job();
-    STARTUPINFOW si{.cb = sizeof(si)};
-    si.dwFlags |= STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    wil::unique_process_information pi;
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, exe_dir().c_str(), &si, &pi)) {
+        const fs::path script = settings.vision_script.empty() ? exe_dir() / L"python" / L"usyseek_vision.py" : fs::path{to_wide(settings.vision_script)};
+        if (!fs::exists(script, ec)) return 1;
+
+        std::wstring cmd = concat_wide(
+            L"\"", venv.python_exe, L"\" -u \"", script,
+            L"\" --export-text \"", settings.model_dir, L"\" \"", settings.model_name, L"\"");
+        const wil::unique_handle job = make_kill_on_close_job();
+        STARTUPINFOW si{.cb = sizeof(si)};
+        si.dwFlags |= STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        wil::unique_process_information pi;
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, exe_dir().c_str(), &si, &pi)) {
+            return 1;
+        }
+        if (job) AssignProcessToJobObject(job.get(), pi.hProcess);
+        ResumeThread(pi.hThread);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        if (code != 0) return static_cast<int>(code);
+    }
+
+    try {
+        optimize_onnx_to_ort(onnx_path, ort_path);
+        return 0;
+    } catch (const std::exception& e) {
+        std::println("optimize_onnx_to_ort failed: {}", e.what());
         return 1;
     }
-    if (job) AssignProcessToJobObject(job.get(), pi.hProcess);
-    ResumeThread(pi.hThread);
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    return static_cast<int>(code);
 }
 
 int run_indexer(const Settings& settings) {
@@ -1885,16 +1901,33 @@ int run_indexer(const Settings& settings) {
     });
     pr.d.todo = todo.size();
 
-    const fs::path onnx = fs::path{to_wide(settings.model_dir)} / concat_wide(settings.model_name, L"-text.onnx");
-    std::error_code onnx_ec;
+    const fs::path model_dir_path = to_wide(settings.model_dir);
+    const fs::path ort = model_dir_path / concat_wide(settings.model_name, L"-text.ort");
+    const fs::path onnx = model_dir_path / concat_wide(settings.model_name, L"-text.onnx");
+    std::error_code ort_ec;
     if (todo.empty() || stopping()) {
         std::string export_err;
-        if (!stopping() && !fs::exists(onnx, onnx_ec)) {
-            if (loader.done.load(std::memory_order_acquire) && loader.error.empty()) {
+        if (!stopping() && !fs::exists(ort, ort_ec)) {
+            if (fs::exists(onnx, ort_ec)) {
+                loader.cancel_and_join();
+                pr.phase(Phase::LoadingModel, L"Optimizing text model");
+                try {
+                    optimize_onnx_to_ort(onnx, ort);
+                } catch (const std::exception& e) {
+                    if (!stopping()) {
+                        export_err = e.what();
+                        std::println("optimize_onnx_to_ort failed: {}", e.what());
+                    }
+                }
+            } else if (loader.done.load(std::memory_order_acquire) && loader.error.empty()) {
                 loader.thread.join();
                 pr.phase(Phase::LoadingModel, L"Exporting text model");
                 try {
                     vision.export_text(settings.model_dir, settings.model_name);
+                    if (!stopping()) {
+                        pr.phase(Phase::LoadingModel, L"Optimizing text model");
+                        optimize_onnx_to_ort(onnx, ort);
+                    }
                 } catch (const std::exception& e) {
                     if (!stopping()) {
                         export_err = e.what();
@@ -1947,10 +1980,15 @@ int run_indexer(const Settings& settings) {
     }
     copy_wstr(pr.d.device, vision.device);
 
-    if (!fs::exists(onnx, onnx_ec)) {
+    if (!fs::exists(ort, ort_ec)) {
         try {
-            pr.phase(Phase::LoadingModel, L"Exporting text model");
-            vision.export_text(settings.model_dir, settings.model_name);
+            if (!fs::exists(onnx, ort_ec)) {
+                pr.phase(Phase::LoadingModel, L"Exporting text model");
+                vision.export_text(settings.model_dir, settings.model_name);
+            }
+            if (stopping()) return 2;
+            pr.phase(Phase::LoadingModel, L"Optimizing text model");
+            optimize_onnx_to_ort(onnx, ort);
         } catch (const std::exception& e) {
             if (stopping()) return 2;
             pr.phase(Phase::Error, py_error_text(e));

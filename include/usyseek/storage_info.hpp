@@ -26,6 +26,7 @@ struct ModelStorageInfo {
     std::string name;
     bool weights = false;
     bool tokenizer = false;
+    bool ort = false;
     bool onnx = false;
     bool partial = false;
     uint64_t bytes = 0;
@@ -74,25 +75,28 @@ namespace detail {
 
 } // namespace detail
 
-/// Scans `model_dir` for downloaded model weights, tokenizers, exported text ONNX files, and partial downloads.
+/// Scans `model_dir` for downloaded model weights, tokenizers, exported text ORT/ONNX files, and partial downloads.
 [[nodiscard]] inline std::vector<ModelStorageInfo> scan_downloaded_models(const std::filesystem::path& model_dir) {
     namespace fs = std::filesystem;
     std::vector<ModelStorageInfo> out;
     std::error_code ec;
     if (model_dir.empty() || !fs::exists(model_dir, ec)) return out;
 
-    enum class Kind : uint8_t { Weights, Tokenizer, Onnx, Meta, Partial };
+    enum class Kind : uint8_t { Weights, Tokenizer, Ort, Onnx, Meta, Partial };
     struct SuffixRule {
         std::string_view suffix;
         Kind kind;
     };
-    static constexpr std::array<SuffixRule, 11> rules = {{
+    static constexpr std::array<SuffixRule, 14> rules = {{
         {.suffix = ".safetensors.part", .kind = Kind::Partial},
         {.suffix = ".safetensors", .kind = Kind::Weights},
         {.suffix = "-tokenizer.json.part", .kind = Kind::Partial},
         {.suffix = "-tokenizer.json", .kind = Kind::Tokenizer},
         {.suffix = "-config.json.part", .kind = Kind::Partial},
         {.suffix = "-config.json", .kind = Kind::Meta},
+        {.suffix = "-text.ort.data", .kind = Kind::Ort},
+        {.suffix = "-text.ort.tmp", .kind = Kind::Partial},
+        {.suffix = "-text.ort", .kind = Kind::Ort},
         {.suffix = "-text.onnx.data", .kind = Kind::Onnx},
         {.suffix = "-text.onnx.tmp", .kind = Kind::Partial},
         {.suffix = "-text.onnx", .kind = Kind::Onnx},
@@ -114,6 +118,7 @@ namespace detail {
             switch (r.kind) {
                 case Kind::Weights: info.weights = true; break;
                 case Kind::Tokenizer: info.tokenizer = true; break;
+                case Kind::Ort: info.ort = true; break;
                 case Kind::Onnx: info.onnx = true; break;
                 case Kind::Meta: break;
                 case Kind::Partial: info.partial = true; break;
@@ -135,13 +140,16 @@ namespace detail {
 /// Returns the model-specific files belonging to `name` inside `model_dir` (never shared `tokenizer.json`).
 [[nodiscard]] inline std::vector<std::filesystem::path> model_storage_paths(const std::filesystem::path& model_dir, std::string_view name) {
     if (model_dir.empty() || !detail::valid_model_stem(name)) return {};
-    static constexpr std::array<std::string_view, 11> suffixes = {
+    static constexpr std::array<std::string_view, 14> suffixes = {
         ".safetensors",
         ".safetensors.part",
         "-tokenizer.json",
         "-tokenizer.json.part",
         "-config.json",
         "-config.json.part",
+        "-text.ort",
+        "-text.ort.data",
+        "-text.ort.tmp",
         "-text.onnx",
         "-text.onnx.data",
         "-text.onnx.tmp",

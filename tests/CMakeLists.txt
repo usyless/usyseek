@@ -46,14 +46,31 @@ if(NOT EXISTS "${USYSEEK_TEST_USYLIBPP_INCLUDE_DIR}/usylibpp/strings.hpp")
     set(USYSEEK_TEST_USYLIBPP_INCLUDE_DIR "${usylibpp_SOURCE_DIR}/include")
 endif()
 
+set(USYSEEK_TEST_ORT_DIR "")
+file(GLOB _ort_candidates "${CMAKE_CURRENT_SOURCE_DIR}/../build/_deps/onnxruntime-*/onnxruntime-win-x64-*")
+if(_ort_candidates)
+    list(GET _ort_candidates 0 USYSEEK_TEST_ORT_DIR)
+endif()
+
 file(GLOB test_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp")
 foreach(src IN LISTS test_sources)
     get_filename_component(name "${src}" NAME_WE)
+    if(name STREQUAL "ort_optimize_test" AND NOT EXISTS "${USYSEEK_TEST_ORT_DIR}/lib/onnxruntime.lib")
+        continue()
+    endif()
     add_executable(${name} "${src}")
     target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
     target_include_directories(${name} SYSTEM PRIVATE "${USYSEEK_TEST_USYLIBPP_INCLUDE_DIR}")
     if(name STREQUAL "tag_store_test")
         target_link_libraries(${name} PRIVATE usyseek_tests_sqlite3)
+    elseif(name STREQUAL "ort_optimize_test")
+        target_include_directories(${name} SYSTEM PRIVATE "${USYSEEK_TEST_ORT_DIR}/include")
+        target_link_libraries(${name} PRIVATE "${USYSEEK_TEST_ORT_DIR}/lib/onnxruntime.lib")
+        add_custom_command(TARGET ${name} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${USYSEEK_TEST_ORT_DIR}/lib/onnxruntime.dll"
+                "$<TARGET_FILE_DIR:${name}>/onnxruntime.dll"
+        )
     endif()
     add_test(NAME ${name} COMMAND ${name})
 endforeach()

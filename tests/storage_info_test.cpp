@@ -47,14 +47,15 @@ void write_bytes(const fs::path& p, size_t n) {
 void scans_and_deletes_downloaded_models() {
     const TempDir dir("models");
 
-    // Full model (including optional config & text metadata sidecars)
+    // Full model (including optional config, ORT + sidecar, & text metadata sidecars)
     write_bytes(dir.path / "PE-Core-L-14-336.safetensors", 100);
     write_bytes(dir.path / "PE-Core-L-14-336-config.json", 10);
     write_bytes(dir.path / "PE-Core-L-14-336-tokenizer.json", 20);
-    write_bytes(dir.path / "PE-Core-L-14-336-text.onnx", 40);
+    write_bytes(dir.path / "PE-Core-L-14-336-text.ort", 30);
+    write_bytes(dir.path / "PE-Core-L-14-336-text.ort.data", 10);
     write_bytes(dir.path / "PE-Core-L-14-336-text.json", 5);
 
-    // Partial + orphaned ONNX model
+    // Partial + orphaned legacy ONNX model
     write_bytes(dir.path / "alpha-model-text.onnx", 15);
     write_bytes(dir.path / "alpha-model-text.json", 4);
     write_bytes(dir.path / "alpha-model-config.json", 6);
@@ -70,6 +71,7 @@ void scans_and_deletes_downloaded_models() {
                            .name = "alpha-model",
                            .weights = false,
                            .tokenizer = false,
+                           .ort = false,
                            .onnx = true,
                            .partial = true,
                            .bytes = 75,
@@ -78,7 +80,8 @@ void scans_and_deletes_downloaded_models() {
                            .name = "PE-Core-L-14-336",
                            .weights = true,
                            .tokenizer = true,
-                           .onnx = true,
+                           .ort = true,
+                           .onnx = false,
                            .partial = false,
                            .bytes = 175,
                        }));
@@ -93,8 +96,15 @@ void scans_and_deletes_downloaded_models() {
     // Other model and shared tokenizer remain intact
     CHECK(fs::exists(dir.path / "PE-Core-L-14-336.safetensors"));
     CHECK(fs::exists(dir.path / "PE-Core-L-14-336-config.json"));
+    CHECK(fs::exists(dir.path / "PE-Core-L-14-336-text.ort"));
+    CHECK(fs::exists(dir.path / "PE-Core-L-14-336-text.ort.data"));
     CHECK(fs::exists(dir.path / "PE-Core-L-14-336-text.json"));
     CHECK(fs::exists(dir.path / "tokenizer.json"));
+
+    // Deleting an ORT model removes both .ort and .ort.data
+    CHECK(delete_downloaded_model(dir.path, "PE-Core-L-14-336", &err));
+    CHECK(!fs::exists(dir.path / "PE-Core-L-14-336-text.ort"));
+    CHECK(!fs::exists(dir.path / "PE-Core-L-14-336-text.ort.data"));
 }
 
 void scans_edge_collections_on_disk() {
