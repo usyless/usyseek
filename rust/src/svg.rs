@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::LazyLock;
 
 use resvg::{tiny_skia, usvg};
 
@@ -26,15 +26,10 @@ pub struct UsySvgInfo {
     pub src_height: u32,
 }
 
-/// System fonts are enumerated once per process, on the first SVG that is rendered.
-fn fontdb() -> Arc<usvg::fontdb::Database> {
-    static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    DB.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    })
-    .clone()
+/// System fonts are enumerated once per process, when text first needs a font.
+fn font_resolver() -> &'static usvg::FontdbResolver {
+    static RESOLVER: LazyLock<usvg::FontdbResolver> = LazyLock::new(usvg::FontdbResolver::system);
+    &RESOLVER
 }
 
 fn render(
@@ -63,10 +58,13 @@ fn render(
 
     let opt = usvg::Options {
         resources_dir: path.parent().map(Path::to_path_buf),
-        fontdb: fontdb(),
         ..Default::default()
     };
-    let tree = usvg::Tree::from_data(&data, &opt).map_err(err)?;
+    let resolvers = usvg::Resolvers {
+        font: font_resolver(),
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(&data, &opt, &resolvers).map_err(err)?;
     let (sw, sh) = (tree.size().width(), tree.size().height());
     if !(sw > 0.0 && sh > 0.0) {
         return Err("SVG has no size".into());

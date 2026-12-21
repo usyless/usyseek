@@ -24,7 +24,7 @@ use qdrant_edge::{
     VectorInternal, VectorStorageDatatype, VectorStructInternal, WithPayloadInterface, WithVector,
 };
 use serde_json::{Map as JsonMap, Value as Json};
-use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+use tokenizers::{EncodeOptions, PaddingParams, Tokenizer, TruncationParams};
 
 // ---------------------------------------------------------------------------------------------
 // ABI helpers
@@ -209,13 +209,15 @@ fn create_edge_shard(dir: &Path, dim: usize) -> Result<EdgeShard, String> {
             #[allow(deprecated)]
             HnswIndexConfig {
                 m: 0,
-                ef_construct: 100,
+                ef_construct: Some(100),
                 full_scan_threshold: 10000,
                 max_indexing_threads: 0,
                 on_disk: None,
                 memory: Some(Memory::Cold),
                 payload_m: None,
                 inline_storage: None,
+                indexing_algorithm: None,
+                indexing_effort: None,
             }
         })
         .optimizers(EdgeOptimizersConfig {
@@ -1834,6 +1836,7 @@ pub unsafe extern "C" fn usy_qd_facet_tags(
 
 pub struct UsyTokenizer {
     tok: Tokenizer,
+    encode_opts: EncodeOptions,
     ctx: usize,
     pad_to_max: bool,
 }
@@ -1856,31 +1859,22 @@ pub unsafe extern "C" fn usy_tok_load_ex(
         unsafe { write_out(out, "max_length must be > 0".into()) };
         return ptr::null_mut();
     }
-    let mut tok = match Tokenizer::from_file(path.as_str()) {
+    let tok = match tokenizers::from_file(path.as_str()) {
         Ok(t) => t,
         Err(e) => {
             unsafe { write_out(out, e.to_string()) };
             return ptr::null_mut();
         }
     };
-    if let Err(e) = tok.with_truncation(Some(TruncationParams {
-        max_length,
-        ..Default::default()
-    })) {
-        unsafe { write_out(out, e.to_string()) };
-        return ptr::null_mut();
-    }
-    if pad_to_max {
-        tok.with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::Fixed(max_length),
-            pad_id: 0,
-            ..Default::default()
-        }));
+    let encode_opts = EncodeOptions::default().with_truncation(TruncationParams::new(max_length));
+    let encode_opts = if pad_to_max {
+        encode_opts.with_padding(PaddingParams::fixed(max_length).with_pad_id(0))
     } else {
-        tok.with_padding(None);
-    }
+        encode_opts.without_padding()
+    };
     Box::into_raw(Box::new(UsyTokenizer {
         tok,
+        encode_opts,
         ctx: max_length,
         pad_to_max,
     }))
@@ -1933,10 +1927,13 @@ pub unsafe extern "C" fn usy_tok_encode(
     if t.ctx == 0 {
         return 0;
     }
-    let Ok(enc) = t.tok.encode(text.as_str(), true) else {
+    let Ok(encodings) = t.tok.encode(text.as_str(), &t.encode_opts).wait() else {
         return 0;
     };
-    let enc_ids = enc.get_ids();
+    let Some(enc) = encodings.first() else {
+        return 0;
+    };
+    let enc_ids = enc.ids();
     if t.pad_to_max {
         // Zero via raw pointer before creating `&mut [i64]` so uninitialized C++ stack buffers are sound.
         unsafe { ptr::write_bytes(ids, 0, t.ctx) };
@@ -2646,7 +2643,13 @@ mod tests {
                     {"Sequence": {"id": "A", "type_id": 0}},
                     {"SpecialToken": {"id": "</s>", "type_id": 0}}
                 ],
-                "pair": [],
+                "pair": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"SpecialToken": {"id": "</s>", "type_id": 0}},
+                    {"Sequence": {"id": "B", "type_id": 1}},
+                    {"SpecialToken": {"id": "</s>", "type_id": 1}}
+                ],
                 "special_tokens": {
                     "<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]},
                     "</s>": {"id": "</s>", "ids": [2], "tokens": ["</s>"]}
@@ -2669,8 +2672,13 @@ mod tests {
         // Fixed padding mode
         let mut buf = usy_buf_empty();
         let fixed = unsafe { usy_tok_load(ustr(&path_str), 6, &mut buf) };
+        let err_msg = if buf.ptr.is_null() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(unsafe { slice::from_raw_parts(buf.ptr, buf.len) }).into_owned()
+        };
         unsafe { usy_buf_free(buf) };
-        assert!(!fixed.is_null());
+        assert!(!fixed.is_null(), "usy_tok_load failed: {err_msg}");
         let mut ids = [-1i64; 6];
         let n = unsafe { usy_tok_encode(fixed, ustr("red cat"), ids.as_mut_ptr()) };
         assert_eq!(n, 6);
