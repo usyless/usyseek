@@ -12,9 +12,12 @@
 #include <usyseek/indexer/media.hpp>
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <format>
+#include <fstream>
 #include <future>
 #include <mutex>
 #include <print>
@@ -227,9 +230,26 @@ struct FileEntry {
     std::vector<std::string> tags;
 };
 
-bool write_everything_exe(const fs::path& target) {
+bool file_matches_bytes(const fs::path& path, std::span<const char> expected) {
     std::error_code ec;
-    if (fs::exists(target, ec)) return true;
+    const auto sz = fs::file_size(path, ec);
+    if (ec || sz != expected.size()) return false;
+
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+
+    std::array<char, 16384> buf; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    size_t offset = 0;
+    while (offset < expected.size()) {
+        const size_t chunk = std::min(buf.size(), expected.size() - offset);
+        if (!file.read(buf.data(), static_cast<std::streamsize>(chunk))) return false;
+        if (std::memcmp(buf.data(), expected.data() + offset, chunk) != 0) return false;
+        offset += chunk;
+    }
+    return true;
+}
+
+bool write_everything_exe(const fs::path& target) {
     const HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(IDR_EVERYTHING_EXE), RT_RCDATA);
     if (!res) return false;
     const HGLOBAL loaded = LoadResource(nullptr, res);
@@ -237,8 +257,32 @@ bool write_everything_exe(const fs::path& target) {
     const auto* ptr = static_cast<const char*>(LockResource(loaded));
     const DWORD size = SizeofResource(nullptr, res);
     if (!ptr || size == 0) return false;
+
+    const std::span<const char> embedded{ptr, size};
+    if (file_matches_bytes(target, embedded)) return true;
+
+    std::error_code ec;
     fs::create_directories(target.parent_path(), ec);
-    return ulp::fs::write(target, std::span<const char>{ptr, size});
+
+    fs::path tmp = target;
+    tmp += L".tmp";
+    if (!ulp::fs::write(tmp, embedded)) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+
+    // Retry briefly in case a just-closed Everything.exe process is still releasing its image lock.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (true) {
+        if (MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING) != 0) {
+            return true;
+        }
+        if (stopping() || std::chrono::steady_clock::now() >= deadline) {
+            fs::remove(tmp, ec);
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
 }
 
 bool write_everything_lean_config(const fs::path& target) {
@@ -287,6 +331,24 @@ public:
         // Always run our own private Everything instance (never use or interfere with a user-running instance)
         const fs::path everything_dir = data_dir() / L"Everything";
         const fs::path exe = everything_dir / L"Everything.exe";
+
+        owned_ = std::make_unique<ulp::Everything3>(ulp::everything3::InstanceName{EVERYTHING_INSTANCE}, exe);
+
+        // If a prior private Everything instance is still running or flushing its DB on exit, close it
+        // before updating Everything.exe or launching a new instance so the binary is not locked on disk
+        // and CLI arguments are not forwarded into a dying process.
+        if (owned_->is_ipc_running()) {
+            owned_->close_everything(true);
+            const auto exit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (owned_->is_ipc_running() && !stopping() && std::chrono::steady_clock::now() < exit_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            if (stopping()) {
+                error = L"Stopped";
+                return false;
+            }
+        }
+
         if (!write_everything_exe(exe)) {
             error = L"Could not extract Everything.exe";
             return false;
@@ -305,22 +367,6 @@ public:
             if (!vols.empty()) vols += L';';
             vols += d;
             vols += L':';
-        }
-
-        owned_ = std::make_unique<ulp::Everything3>(ulp::everything3::InstanceName{EVERYTHING_INSTANCE}, exe);
-
-        // If a prior private Everything instance is still flushing its DB on exit, wait briefly
-        // before launching a new one so CLI arguments are not forwarded into a dying process.
-        if (owned_->is_ipc_running()) {
-            owned_->close_everything(true);
-            const auto exit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (owned_->is_ipc_running() && !stopping() && std::chrono::steady_clock::now() < exit_deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
-            }
-            if (stopping()) {
-                error = L"Stopped";
-                return false;
-            }
         }
 
         const std::wstring args = usyseek::indexer::build_everything_args(vols, scope.everything_exclude_folders(), lean_ini_arg);
