@@ -59,33 +59,100 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${USYSEEK_BIN_DIR}")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${USYSEEK_BIN_DIR}")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG "${USYSEEK_BIN_DIR}")
 
-# Downloads and extracts an archive once; ${OUT_VAR} receives the extraction directory.
-function(usyseek_fetch_archive NAME URL OUT_VAR)
-    set(archive "${USYSEEK_DEPS_DIR}/${NAME}.zip")
-    set(dir "${USYSEEK_DEPS_DIR}/${NAME}")
-    if(NOT EXISTS "${archive}")
-        message(STATUS "[usyseek] Downloading ${URL}")
-        file(DOWNLOAD "${URL}" "${archive}" SHOW_PROGRESS STATUS st)
-        list(GET st 0 code)
-        if(NOT code EQUAL 0)
-            file(REMOVE "${archive}")
-            message(FATAL_ERROR "[usyseek] Failed to download ${URL}")
-        endif()
-    endif()
-    if(NOT EXISTS "${dir}/.extracted")
-        file(REMOVE_RECURSE "${dir}")
-        file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${dir}")
-        file(TOUCH "${dir}/.extracted")
-    endif()
-    set(${OUT_VAR} "${dir}" PARENT_SCOPE)
-endfunction()
+##### ONNX Runtime (CPU, minimal source build) - text tower in the search UI + ONNX->ORT optimization
+FetchContent_Declare(
+    onnxruntime
+    GIT_REPOSITORY https://github.com/microsoft/onnxruntime.git
+    GIT_TAG "v${USYSEEK_ORT_VERSION}"
+    GIT_SHALLOW TRUE
+    GIT_SUBMODULES ""
+)
+cmake_policy(PUSH)
+cmake_policy(SET CMP0169 OLD)
+FetchContent_GetProperties(onnxruntime)
+if(NOT onnxruntime_POPULATED)
+    FetchContent_Populate(onnxruntime)
+endif()
+cmake_policy(POP)
 
-##### Prebuilt binaries
-# ONNX Runtime (CPU) - text tower in the search UI
-usyseek_fetch_archive(onnxruntime-${USYSEEK_ORT_VERSION}
-    "https://github.com/microsoft/onnxruntime/releases/download/v${USYSEEK_ORT_VERSION}/onnxruntime-win-x64-${USYSEEK_ORT_VERSION}.zip"
-    ORT_EXTRACT_DIR)
-set(ORT_ROOT "${ORT_EXTRACT_DIR}/onnxruntime-win-x64-${USYSEEK_ORT_VERSION}")
+set(ORT_SOURCE_DIR "${onnxruntime_SOURCE_DIR}")
+set(ORT_INCLUDE_DIR "${ORT_SOURCE_DIR}/include/onnxruntime/core/session")
+set(ORT_BUILD_DIR "${USYSEEK_DEPS_DIR}/onnxruntime-build")
+set(ORT_DLL "${ORT_BUILD_DIR}/onnxruntime.dll")
+set(ORT_IMPLIB "${ORT_BUILD_DIR}/onnxruntime.lib")
+set(ORT_RUNTIME_DLL "${USYSEEK_BIN_DIR}/onnxruntime.dll")
+
+set(ORT_CMAKE_ARGS
+    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+    -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+    -DCMAKE_POLICY_DEFAULT_CMP0069=NEW
+    -DCMAKE_POLICY_DEFAULT_CMP0091=NEW
+    -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=${USYSEEK_USE_INTERPROCEDURAL_OPTIMIZATION}
+    -Donnxruntime_ENABLE_LTO=${USYSEEK_USE_INTERPROCEDURAL_OPTIMIZATION}
+    -Donnxruntime_BUILD_SHARED_LIB=ON
+    -Donnxruntime_BUILD_UNIT_TESTS=OFF
+    -Donnxruntime_BUILD_OPSCHEMA_LIB=OFF
+    -Donnxruntime_ENABLE_PYTHON=OFF
+    -Donnxruntime_USE_TELEMETRY=OFF
+    -Donnxruntime_USE_KLEIDIAI=OFF
+    -Donnxruntime_USE_FULL_PROTOBUF=OFF
+    -Donnxruntime_DISABLE_CONTRIB_OPS=OFF
+    -Donnxruntime_DISABLE_ML_OPS=ON
+    -Donnxruntime_DISABLE_GENERATION_OPS=ON
+    -Donnxruntime_DISABLE_RTTI=ON
+    -Donnxruntime_DISABLE_EXCEPTIONS=ON
+    -Donnxruntime_DISABLE_STRING_TYPE=ON
+    -Donnxruntime_DISABLE_SPARSE_TENSORS=ON
+    -Donnxruntime_DISABLE_OPTIONAL_TYPE=ON
+    -Donnxruntime_DISABLE_FLOAT4_TYPES=ON
+    -Donnxruntime_DISABLE_FLOAT8_TYPES=ON
+    -Donnxruntime_DISABLE_DEVICE_DISCOVERY=ON
+    -Donnxruntime_DISABLE_STREAM=ON
+)
+if(USYSEEK_USE_STATIC_MSVCRT)
+    list(APPEND ORT_CMAKE_ARGS
+        -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        -DONNX_USE_MSVC_STATIC_RUNTIME=ON
+        -Dprotobuf_MSVC_STATIC_RUNTIME=ON
+        -DABSL_MSVC_STATIC_RUNTIME=ON
+    )
+endif()
+
+# Stamp file tracks version + configure flags so ORT only rebuilds when they change.
+set(ORT_CONFIG_STAMP "${ORT_BUILD_DIR}/ort_config.stamp")
+set(_ort_config_content "version=${USYSEEK_ORT_VERSION}\ngenerator=${CMAKE_GENERATOR}\nargs=${ORT_CMAKE_ARGS}\n")
+set(_ort_config_changed TRUE)
+if(EXISTS "${ORT_CONFIG_STAMP}")
+    file(READ "${ORT_CONFIG_STAMP}" _ort_existing_config)
+    if("${_ort_existing_config}" STREQUAL "${_ort_config_content}")
+        set(_ort_config_changed FALSE)
+    endif()
+endif()
+if(_ort_config_changed)
+    file(MAKE_DIRECTORY "${ORT_BUILD_DIR}")
+    file(WRITE "${ORT_CONFIG_STAMP}" "${_ort_config_content}")
+endif()
+
+add_custom_command(
+    OUTPUT "${ORT_DLL}" "${ORT_IMPLIB}" "${ORT_RUNTIME_DLL}"
+    COMMAND "${CMAKE_COMMAND}" -S "${ORT_SOURCE_DIR}/cmake" -B "${ORT_BUILD_DIR}" -G "${CMAKE_GENERATOR}" ${ORT_CMAKE_ARGS}
+    COMMAND "${CMAKE_COMMAND}" --build "${ORT_BUILD_DIR}" --target onnxruntime --parallel
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${USYSEEK_BIN_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${ORT_DLL}" "${ORT_RUNTIME_DLL}"
+    DEPENDS "${ORT_CONFIG_STAMP}"
+    COMMENT "Building minimal onnxruntime.dll (v${USYSEEK_ORT_VERSION})..."
+    USES_TERMINAL
+    VERBATIM
+)
+add_custom_target(onnxruntime_build DEPENDS "${ORT_DLL}" "${ORT_IMPLIB}" "${ORT_RUNTIME_DLL}")
+add_library(onnxruntime SHARED IMPORTED GLOBAL)
+set_target_properties(onnxruntime PROPERTIES
+    IMPORTED_LOCATION "${ORT_DLL}"
+    IMPORTED_IMPLIB "${ORT_IMPLIB}"
+    INTERFACE_INCLUDE_DIRECTORIES "${ORT_INCLUDE_DIR}"
+)
+add_dependencies(onnxruntime onnxruntime_build)
 
 ##### Rust cdylib (qdrant-edge + tokenizers + resvg)
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
@@ -213,16 +280,13 @@ add_executable(usyseek-ui WIN32
 )
 set_target_properties(usyseek-ui PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_compile_definitions(usyseek-ui PRIVATE USYSEEK_TARGET_UI)
-target_include_directories(usyseek-ui SYSTEM PRIVATE "${ORT_ROOT}/include")
+target_include_directories(usyseek-ui SYSTEM PRIVATE "${ORT_INCLUDE_DIR}")
 target_link_libraries(usyseek-ui PRIVATE
     usyseek_common
     usyseek_rust
-    "${ORT_ROOT}/lib/onnxruntime.lib"
+    onnxruntime
     d2d1 dwrite d3d11 d3dcompiler dxgi dxguid dcomp dwmapi windowscodecs mfplat mfuuid
     shell32 shlwapi shcore ole32 oleaut32 user32 gdi32 imm32 uxtheme propsys winhttp version comdlg32 bcrypt
-)
-add_custom_command(TARGET usyseek-ui POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${ORT_ROOT}/lib/onnxruntime.dll" "$<TARGET_FILE_DIR:usyseek-ui>/onnxruntime.dll"
 )
 
 ##### usyseek-indexer.exe - scanning + embedding (Everything, WIC, Media Foundation, shared-memory Python worker)
@@ -235,21 +299,18 @@ add_executable(usyseek-indexer
 )
 set_target_properties(usyseek-indexer PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_compile_definitions(usyseek-indexer PRIVATE USYSEEK_TARGET_INDEXER)
-target_include_directories(usyseek-indexer SYSTEM PRIVATE "${ORT_ROOT}/include")
+target_include_directories(usyseek-indexer SYSTEM PRIVATE "${ORT_INCLUDE_DIR}")
 target_link_libraries(usyseek-indexer PRIVATE
     usyseek_common
     usyseek_rust
-    "${ORT_ROOT}/lib/onnxruntime.lib"
+    onnxruntime
     windowscodecs mfplat mfreadwrite mfuuid propsys
     shell32 shlwapi ole32 oleaut32 user32
-)
-add_custom_command(TARGET usyseek-indexer POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${ORT_ROOT}/lib/onnxruntime.dll" "$<TARGET_FILE_DIR:usyseek-indexer>/onnxruntime.dll"
 )
 
 ##### Runtime layout next to the executables
 add_custom_target(usyseek_runtime ALL
-    DEPENDS usyseek_rust_build
+    DEPENDS usyseek_rust_build onnxruntime_build
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${USYSEEK_BIN_DIR}/python"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_SOURCE_DIR}/python/usyseek_vision.py" "${USYSEEK_BIN_DIR}/python/usyseek_vision.py"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_SOURCE_DIR}/python/mistral_contrastive.py" "${USYSEEK_BIN_DIR}/python/mistral_contrastive.py"
