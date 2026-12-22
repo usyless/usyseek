@@ -4873,7 +4873,19 @@ private:
         wil::com_ptr<AsyncDataObject> async_drop;
         {
             dragging_out_ = true;
-            const auto clear_dragging = wil::scope_exit([&] { dragging_out_ = false; });
+            if (sh_.on_modal_sizemove) {
+                sh_.on_modal_sizemove(true);
+            } else {
+                set_modal_sizemove(true);
+            }
+            const auto clear_dragging = wil::scope_exit([&] {
+                dragging_out_ = false;
+                if (sh_.on_modal_sizemove) {
+                    sh_.on_modal_sizemove(false);
+                } else {
+                    set_modal_sizemove(false);
+                }
+            });
             // Not topmost while the target works, so its dialogs (e.g. file conflict prompts) are not hidden behind this window
             SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             async_drop = drag_media(hwnd_, paths, &drag_err);
